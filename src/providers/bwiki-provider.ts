@@ -150,6 +150,19 @@ export class BwikiProvider implements LoreProvider {
       });
     }
 
+    // Fast-fail in 0ms when circuit is strictly OPEN (no artificial rate-limiter wait)
+    const preCheck = this.circuitBreaker.getSnapshot('bwiki_page');
+    if (preCheck.state === 'OPEN') {
+      throw new ProviderError({
+        code: 'RATE_LIMITED_COOLDOWN',
+        source: 'bwiki',
+        message: `BWIKI page circuit breaker is open (${preCheck.lastReason ?? 'recent limit'}); retry after ${preCheck.retryAfterSeconds}s.`,
+        retryable: true,
+        retryAfterSeconds: preCheck.retryAfterSeconds,
+        circuitShortCircuit: true,
+      });
+    }
+
     return this.pageRateLimiter.schedule(async () => {
       const check = this.circuitBreaker.tryAcquire('bwiki_page');
       if (!check.allowed) {
@@ -354,6 +367,19 @@ export class BwikiProvider implements LoreProvider {
     const cleanQuery = normalizeInlineText(query);
     if (!cleanQuery) {
       return [];
+    }
+
+    // Fast-fail in 0ms when API circuit is strictly OPEN (no artificial token-bucket wait)
+    const preCheck = this.circuitBreaker.getSnapshot('bwiki_api');
+    if (preCheck.state === 'OPEN') {
+      throw new ProviderError({
+        code: 'RATE_LIMITED_COOLDOWN',
+        source: 'bwiki',
+        message: `BWIKI API cooldown active (${preCheck.lastReason ?? 'rate limit'}); retry after ${preCheck.retryAfterSeconds}s.`,
+        retryable: true,
+        retryAfterSeconds: preCheck.retryAfterSeconds,
+        circuitShortCircuit: true,
+      });
     }
 
     return this.apiRateLimiter.schedule(async () => {

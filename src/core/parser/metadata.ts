@@ -353,9 +353,32 @@ export function extractFandomCrossLangTitles(
           langCell,
         )
       ) {
-        const valueCell = cells.eq(1).clone();
-        valueCell.find('sup, rt, rp, .reference, .mw-editsection').remove();
-        const rawText = normalizeMiddleDot(valueCell.text());
+        const rawCell = cells.eq(1);
+        const zhSpan = rawCell
+          .find('[lang="zh-Hans"], [lang="zh-hans"], [lang="zh-CN"], [lang="zh-cn"]')
+          .first();
+
+        let rawText = '';
+        if (zhSpan.length > 0) {
+          const spanClone = zhSpan.clone();
+          spanClone.find('sup, rt, rp, .reference, .mw-editsection').remove();
+          rawText = normalizeMiddleDot(spanClone.text());
+        } else {
+          const valueCell = rawCell.clone();
+          valueCell
+            .find(
+              'sup, rt, rp, .reference, .mw-editsection, [lang$="-rm"], [lang*="Latn"], small, i',
+            )
+            .remove();
+          valueCell.find('br').replaceWith('\n');
+          rawText =
+            valueCell
+              .text()
+              .split('\n')
+              .map((line) => normalizeMiddleDot(line))
+              .find((line) => line.length > 0) ?? '';
+        }
+
         if (rawText.length > 0) {
           zhsTitle = rawText;
         }
@@ -517,6 +540,7 @@ export function extractDocumentMetadata(params: {
  */
 export function detectDisambiguation(params: {
   sourceSite: SourceSite;
+  currentTitle?: string;
   hasDisambiguationMarker: boolean;
   totalPlainTextLength: number;
   sectionCount: number;
@@ -529,6 +553,7 @@ export function detectDisambiguation(params: {
 } {
   const {
     sourceSite,
+    currentTitle,
     hasDisambiguationMarker,
     totalPlainTextLength,
     sectionCount,
@@ -538,7 +563,7 @@ export function detectDisambiguation(params: {
   } = params;
 
   const explicitJumpPattern =
-    /(?:消歧义|可能指|可以指|请参见|详见|重定向至|跳转至|may refer to|disambiguation|see\s+also)/i;
+    /(?:消歧义|可能指|可以指|请参见|详见|重定向至|跳转至|名字或内容相近的条目|may refer to|disambiguation|see\s+also)/i;
 
   const hasExplicitJumpText = explicitJumpPattern.test(leadText);
   const isShortStubWithLinks =
@@ -553,8 +578,8 @@ export function detectDisambiguation(params: {
     return { isDisambiguation: false, targets: [] };
   }
 
-  // Gather links from disambiguation boxes or full body (validated through site whitelist)
-  const collected: WikiLinkTarget[] = [...allInternalLinks];
+  // Gather links from disambiguation boxes first, then fallback to body links (validated through site whitelist)
+  const collected: WikiLinkTarget[] = [];
   $('#disambigbox a[href], .disambig a[href], .dmbox a[href]').each(
     (_idx, el) => {
       const href = $(el).attr('href');
@@ -568,8 +593,49 @@ export function detectDisambiguation(params: {
     },
   );
 
+  // Also detect BWIKI's standard top disambiguation box (`本条目介绍的是：...以下为名字或内容相近的条目`)
+  if (sourceSite === 'bwiki') {
+    $('.mw-parser-output > div').slice(0, 3).each((_idx, el) => {
+      const boxText = normalizeInlineText($(el).text());
+      if (/本条目介绍的是[：:].*以下为名字或内容相近的条目/.test(boxText)) {
+        $(el)
+          .find('a[href]')
+          .each((_aIdx, aEl) => {
+            const href = $(aEl).attr('href');
+            if (!href) {
+              return;
+            }
+            const target = parseInternalWikiLink(sourceSite, href, $(aEl).text());
+            if (target) {
+              collected.push(target);
+            }
+          });
+      }
+    });
+  }
+
+  const basePool = collected.length > 0 ? collected : allInternalLinks;
+  const normalizedCurrent = currentTitle ? normalizeWikiTitle(currentTitle) : null;
+  const filtered = basePool.filter((link) => {
+    // Drop self-links without a section anchor and generic site navigation chrome
+    if (
+      normalizedCurrent &&
+      link.target_title === normalizedCurrent &&
+      link.target_section === null
+    ) {
+      return false;
+    }
+    if (
+      sourceSite === 'bwiki' &&
+      /^(?:首页|创建新页面|.*一览)$/.test(link.target_title)
+    ) {
+      return false;
+    }
+    return true;
+  });
+
   return {
     isDisambiguation: true,
-    targets: dedupeWikiLinks(collected),
+    targets: dedupeWikiLinks(filtered.length > 0 ? filtered : basePool),
   };
 }

@@ -545,4 +545,152 @@ describe('Phase 2A: DOM sanitization, unified H2/H3 parsing, citations & conserv
         ?.provenance,
     ).toBe('wiki_editorial');
   });
+
+  it('Phase 3 real-world regression: strips Fandom pinyin from #Other_Languages, recovers BWIKI accordion weapon story & Fandom/BWIKI item descriptions, and cleans BWIKI chrome', () => {
+    // 1. Fandom #Other_Languages pinyin stripping + portable-infobox item description + Change History UI link stripping
+    const fandomItem = parseWikiPage(
+      makeRawPage({
+        source_site: 'fandom',
+        title: 'Synthetic Silver Casket',
+        url: 'https://genshin-impact.fandom.com/wiki/Synthetic_Silver_Casket',
+        categories: ['Quest Items'],
+        html: `<div class="mw-parser-output">
+          <aside class="portable-infobox type-item">
+            <div data-source="description">
+              <div class="pi-data-value">A fictional silver casket left behind at the watchtower.<br>"Keep the lantern burning until dawn."</div>
+            </div>
+          </aside>
+          <p>Synthetic Silver Casket is a fictional quest item.</p>
+          <h2><span class="mw-headline" id="Other_Languages">Other Languages</span></h2>
+          <table>
+            <tr>
+              <td><b>Chinese<br><small>(Simplified)</small></b></td>
+              <td><span lang="zh-Hans">银白星匣</span><br><small><i><span lang="zh-rm">Yínbái Xīngxiá</span></i></small></td>
+            </tr>
+          </table>
+          <h2><span class="mw-headline" id="Change_History">Change History</span></h2>
+          <div class="change-history">
+            <div class="change-history-header">
+              <div>Released in <b>Version 1.2</b></div>
+              <div>[<a href="/wiki/Synthetic_Silver_Casket/Change_History?action=edit">Edit History</a>]</div>
+            </div>
+          </div>
+        </div>`,
+      }),
+    );
+
+    expect(fandomItem.cross_lang_titles?.zh).toBe('银白星匣');
+    expect(fandomItem.cross_lang_titles?.bwiki_url).toBe(
+      'https://wiki.biligame.com/ys/%E9%93%B6%E7%99%BD%E6%98%9F%E5%8C%A3',
+    );
+    const fandomDesc = fandomItem.sections.find((s) => s.heading === 'Description');
+    expect(fandomDesc?.provenance).toBe('ingame_text_transcribed');
+    expect(fandomDesc?.content).toContain('Keep the lantern burning until dawn.');
+    const chSec = fandomItem.sections.find((s) => s.heading === 'Change History');
+    expect(chSec?.content).not.toContain('Edit History');
+
+    // Verify portable-infobox description is NEVER promoted on character/overview pages (0% false-positive rule)
+    const fandomOverview = parseWikiPage(
+      makeRawPage({
+        source_site: 'fandom',
+        title: 'Synthetic Archon',
+        url: 'https://genshin-impact.fandom.com/wiki/Synthetic_Archon',
+        categories: ['Characters', 'Lore'],
+        html: `<div class="mw-parser-output">
+          <aside class="portable-infobox">
+            <div data-source="description"><div class="pi-data-value">Editor summary in infobox.</div></div>
+          </aside>
+          <p>Overview paragraph.</p>
+        </div>`,
+      }),
+    );
+    expect(
+      fandomOverview.sections.some((s) => s.provenance === 'ingame_text_transcribed'),
+    ).toBe(false);
+
+    // 2. BWIKI weapon .YSCard span-wrapped H2 story recovery + site chrome & broken file redlink stripping
+    const bwikiWeapon = parseWikiPage(
+      makeRawPage({
+        source_site: 'bwiki',
+        title: '虚构星银剑',
+        url: 'https://wiki.biligame.com/ys/%E8%99%9A%E6%9E%84%E6%98%9F%E9%93%B6%E5%89%91',
+        categories: ['武器'],
+        html: `<div class="mw-parser-output">
+          <p>html { scroll-padding-top: 33.3%; }</p>
+          <div>阅 编 刷 历 <a href="/ys/%E9%A6%96%E9%A1%B5">首页</a> &gt; 武器图鉴</div>
+          <div class="bg-snm">如果是第一次来，按"Ctrl+D"可以收藏随时查看更新~</div>
+          <div class="YSCard panel">
+            <div class="panel-heading">
+              <span class="clearfix show panel-title collapsed">
+                <h2 class="panel-title"><span class="mw-headline" id="故事">故事</span></h2>
+                <span class="badge pull-right">展开/折叠</span>
+              </span>
+            </div>
+            <div class="panel-body panel-collapse collapse">
+              <p>这是虚构星银大剑的完整实装武器故事文本。</p>
+            </div>
+          </div>
+          <div class="ys-collapse-frame">
+            <div class="ys-collapse-name"><div class="ys-collapse-title">额外片段</div><div class="ys-collapse-explain">折叠</div></div>
+            <div class="ys-collapse-content"><p>折叠内的虚构对话分支。</p></div>
+          </div>
+          <a class="new" title="文件:虚构头像.png">文件:虚构头像.png</a>
+        </div>`,
+      }),
+    );
+
+    const storySec = bwikiWeapon.sections.find((s) => s.heading === '故事');
+    expect(storySec?.provenance).toBe('ingame_text_transcribed');
+    expect(storySec?.content).toContain('这是虚构星银大剑的完整实装武器故事文本');
+    expect(storySec?.content).toContain('[分支: 额外片段]');
+    expect(storySec?.has_dialogue_branches).toBe(true);
+    const fullSerialized = JSON.stringify(bwikiWeapon);
+    expect(fullSerialized).not.toContain('Ctrl+D');
+    expect(fullSerialized).not.toContain('阅 编 刷 历');
+    expect(fullSerialized).not.toContain('scroll-padding-top');
+    expect(fullSerialized).not.toContain('展开/折叠');
+    expect(fullSerialized).not.toContain('文件:虚构头像.png');
+
+    // 3. BWIKI quest item wikitable `描述` promotion (non-disambiguation)
+    const bwikiItem = parseWikiPage(
+      makeRawPage({
+        source_site: 'bwiki',
+        title: '虚构银匣',
+        url: 'https://wiki.biligame.com/ys/%E8%99%9A%E6%9E%84%E9%93%B6%E5%8C%A3',
+        categories: ['任务道具'],
+        html: `<div class="mw-parser-output">
+          <div class="bg-snm">如果是第一次来，按"Ctrl+D"可以收藏随时查看更新~</div>
+          <table class="wikitable">
+            <tr><th>类型</th><td>任务道具</td></tr>
+            <tr><th>描述</th><td>这是一段用于测试的虚构任务道具实装描述文本，记录了守望者的最后留言。</td></tr>
+          </table>
+        </div>`,
+      }),
+    );
+    const bwikiDesc = bwikiItem.sections.find((s) => s.heading === '描述');
+    expect(bwikiDesc?.provenance).toBe('ingame_text_transcribed');
+    expect(bwikiDesc?.content).toContain('记录了守望者的最后留言');
+
+    // 4. Fandom dual #Notes (`[Note 1]`) + #References (`[1]`) preserve exact inline footnote labels
+    const fandomNotesAndRefs = parseWikiPage(
+      makeRawPage({
+        source_site: 'fandom',
+        title: 'Synthetic Citadel',
+        url: 'https://genshin-impact.fandom.com/wiki/Synthetic_Citadel',
+        categories: ['Lore'],
+        html: `<div class="mw-parser-output">
+          <h2><span class="mw-headline" id="History">History</span></h2>
+          <p>Founded long ago.<sup class="reference"><a href="#cite_note-note1">[Note 1]</a></sup> Recorded in stone.<sup class="reference"><a href="#cite_note-ref1">[1]</a></sup></p>
+          <h2><span class="mw-headline" id="Notes">Notes</span></h2>
+          <ol class="references"><li id="cite_note-note1">Editorial translation note.</li></ol>
+          <h2><span class="mw-headline" id="References">References</span></h2>
+          <ol class="references"><li id="cite_note-ref1"><a href="/wiki/Synthetic_Tablet">Synthetic Tablet</a></li></ol>
+        </div>`,
+      }),
+    );
+    const noteCit = fandomNotesAndRefs.citations.find((c) => c.id === 'cite_note-note1');
+    const refCit = fandomNotesAndRefs.citations.find((c) => c.id === 'cite_note-ref1');
+    expect(noteCit?.label).toBe('[Note 1]');
+    expect(refCit?.label).toBe('[1]');
+  });
 });

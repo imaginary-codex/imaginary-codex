@@ -24,6 +24,32 @@ export function extractCitations(
   const citations: CitationItem[] = [];
   const byId = new Map<string, CitationItem>();
 
+  // Map each decoded `cite_note-*` id to its exact inline superscript label (e.g. `[Note 1]`, `[1]`, `[3]`)
+  // so pages with separate `#Notes` and `#References` lists never suffer off-by-N label shifts.
+  const inlineLabelsById = new Map<string, string>();
+  root
+    .find('a[href*="#cite_note-"], a[href*="#cite&#95;note-"]')
+    .each((_idx, aEl) => {
+      const href = $(aEl).attr('href') ?? '';
+      const hashIdx = href.indexOf('#');
+      if (hashIdx < 0) {
+        return;
+      }
+      const decodedTarget = decodeCitationId(href.slice(hashIdx + 1));
+      if (!decodedTarget || inlineLabelsById.has(decodedTarget)) {
+        return;
+      }
+      const rawLabel = normalizeInlineText($(aEl).text());
+      if (rawLabel.length > 0 && rawLabel.length <= 24) {
+        inlineLabelsById.set(
+          decodedTarget,
+          rawLabel.startsWith('[') && rawLabel.endsWith(']')
+            ? rawLabel
+            : `[${rawLabel}]`,
+        );
+      }
+    });
+
   const refLists = root.find('ol.references, .references ol, ul.references');
   let indexCounter = 0;
 
@@ -65,7 +91,7 @@ export function extractCitations(
 
         const item: CitationItem = {
           id: decodedId,
-          label: `[${indexCounter}]`,
+          label: inlineLabelsById.get(decodedId) ?? `[${indexCounter}]`,
           text,
           targets: dedupeWikiLinks(targets),
         };

@@ -10,6 +10,7 @@ import {
   CompliantHttpClient,
   FandomProvider,
   HttpTimeoutError,
+  isFandomNoiseTitle,
   LoreSearchEngine,
   ProviderError,
   SessionCircuitBreaker,
@@ -648,5 +649,66 @@ describe('Phase 2B: LoreSearchEngine 5-tier priority pipeline & cross-language a
     expect(b6Res.degraded).toBe(true);
     expect(b6Res.data?.results).toEqual([]);
     expect(validateSearchOutput(b6Res)).toBe(true);
+  });
+
+  it('Phase 3 regression: filters Fandom /Change History subpages, fast-fails OPEN circuit in 0ms, and skips wasted BWIKI probes on long fabricated questions', async () => {
+    expect(
+      isFandomNoiseTitle('Synthetic Order/Change History', 'Synthetic Order'),
+    ).toBe(true);
+    expect(
+      isFandomNoiseTitle('Synthetic Order/Change History', 'Synthetic Order change history'),
+    ).toBe(false);
+
+    // OPEN circuit breaker must short-circuit in 0ms without sleeping in rate limiter
+    const clock = new VirtualClock(200_000);
+    const circuit = new SessionCircuitBreaker({ clock });
+    circuit.recordFailure('fandom', 'timeout');
+    const fandom = new FandomProvider({
+      httpClient: new CompliantHttpClient({
+        transport: new MockTransport(() => {
+          throw new Error('Should not hit transport when OPEN');
+        }),
+      }),
+      circuitBreaker: circuit,
+      clock,
+    });
+    const before = clock.now();
+    await expect(fandom.search('Synthetic', 5)).rejects.toMatchObject({
+      code: 'RATE_LIMITED_COOLDOWN',
+      circuitShortCircuit: true,
+    });
+    expect(clock.now() - before).toBe(0);
+
+    // Long fabricated Chinese question should skip Tier-2 direct CDN 404 probe & Tier-4 prefix_trim
+    const requestedUrls: string[] = [];
+    const clock2 = new VirtualClock(300_000);
+    const circuit2 = new SessionCircuitBreaker({ clock: clock2 });
+    const http2 = new CompliantHttpClient({
+      transport: new MockTransport((req) => {
+        requestedUrls.push(req.url);
+        if (req.url.includes('/ys/api.php')) {
+          return jsonResponse({ query: { search: [] } });
+        }
+        return htmlResponse('Not found', 404);
+      }),
+    });
+    const engine2 = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: http2, circuitBreaker: circuit2, clock: clock2 }),
+      fandomProvider: new FandomProvider({ httpClient: http2, circuitBreaker: circuit2, clock: clock2 }),
+      circuitBreaker: circuit2,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'zh',
+      clock: clock2,
+    });
+
+    const q5 = await engine2.search({
+      query: '虚构神明真名阿斯塔罗特实装剧情',
+      lang: 'zh',
+    });
+    expect(q5.error).toBeNull();
+    expect(q5.data?.results).toEqual([]);
+    // Only 1 BWIKI API call (no wasted direct CDN HTML 404 probe and no wasted prefix_trim call)
+    expect(requestedUrls).toHaveLength(1);
+    expect(requestedUrls[0]).toContain('/ys/api.php');
   });
 });

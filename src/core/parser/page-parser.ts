@@ -47,14 +47,8 @@ export function parseWikiPage(rawPage: ProviderRawPage): ParsedPage {
   );
   const title = normalizeWikiTitle(rawPage.title);
 
-  // Step 2: Isolate content root & execute security sanitization pipeline
-  const root = resolveContentRoot($);
-  sanitizeContentDom($, root, rawPage.source_site);
-
-  // Step 3: Extract decoded structured footnotes (`citations[]`)
-  const { citations } = extractCitations($, root, rawPage.source_site);
-
-  // Step 4: Infer page type & split into unified H2/H3 sections with conservative provenance
+  // Step 2: Infer page type early so we can safely promote deterministic item descriptions
+  // from infoboxes/item-tables on pure item/weapon/artifact pages before noise stripping.
   const pageType = inferPageType({
     sourceSite: rawPage.source_site,
     title: canonicalTitle,
@@ -63,6 +57,110 @@ export function parseWikiPage(rawPage: ProviderRawPage): ParsedPage {
     isUnreleasedSummaryPage: docMeta.isUnreleasedSummaryPage,
   });
 
+  // Step 2b: Isolate content root & salvage deterministic item description blocks before infobox stripping
+  const root = resolveContentRoot($);
+
+  if (
+    rawPage.source_site === 'fandom' &&
+    (pageType === 'item' || pageType === 'weapon' || pageType === 'artifact')
+  ) {
+    const hasExistingCanonicalHeading = root
+      .find('h2')
+      .toArray()
+      .some((h) =>
+        /^(?:description|item description|lore|text(?:\s+in\b.*)?)$/i.test(
+          $(h).text().replace(/\s+/g, ' ').trim(),
+        ),
+      );
+    if (!hasExistingCanonicalHeading) {
+      const descNode = root
+        .find('.portable-infobox [data-source="description"] .pi-data-value')
+        .first();
+      if (descNode.length > 0) {
+        const clonedDesc = descNode.clone();
+        clonedDesc.find('br').replaceWith('\n');
+        const descText = clonedDesc.text().trim();
+        if (descText.length >= 15) {
+          const wrapper = $('<div class="ic-infobox-description"></div>');
+          wrapper.append(
+            '<h2><span class="mw-headline" id="Description">Description</span></h2>',
+          );
+          const p = $('<p></p>');
+          p.html(descNode.html() ?? '');
+          wrapper.append(p);
+          const firstH2 = root.children('h2, .mw-heading2').first();
+          if (firstH2.length > 0) {
+            firstH2.before(wrapper);
+          } else {
+            root.append(wrapper);
+          }
+        }
+      }
+    }
+  }
+
+  // Step 2c: Execute security & noise sanitization pipeline (applies to salvaged blocks too!)
+  sanitizeContentDom($, root, rawPage.source_site);
+
+  // Promote BWIKI item-table `描述` cell into a canonical section on non-disambiguation item pages
+  if (
+    rawPage.source_site === 'bwiki' &&
+    pageType === 'item' &&
+    !docMeta.hasBeiluBreadcrumb &&
+    !docMeta.isUnreleasedSummaryPage &&
+    !docMeta.hasDisambiguationMarker
+  ) {
+    const rootTextSample = root.text().slice(0, 260);
+    const looksLikeBwikiDisambig =
+      /本条目介绍的是[：:].*以下为名字或内容相近的条目/.test(rootTextSample);
+    const hasExistingBwikiDescHeading = root
+      .find('h2')
+      .toArray()
+      .some((h) =>
+        /^(?:描述|道具描述|物品描述|故事|背景故事)$/.test(
+          $(h).text().replace(/\s+/g, ' ').trim(),
+        ),
+      );
+    if (!looksLikeBwikiDisambig && !hasExistingBwikiDescHeading) {
+      let promoted = false;
+      root.find('table.wikitable tr').each((_idx, tr) => {
+        if (promoted) {
+          return;
+        }
+        const cells = $(tr).children('th, td');
+        if (cells.length < 2) {
+          return;
+        }
+        const label = cells.eq(0).text().replace(/\s+/g, ' ').trim();
+        if (/^(?:描述|物品描述|道具描述)$/.test(label)) {
+          const valCell = cells.eq(1);
+          const plain = valCell.text().replace(/\s+/g, ' ').trim();
+          if (plain.length >= 20) {
+            const wrapper = $('<div class="ic-bwiki-item-description"></div>');
+            wrapper.append(
+              '<h2><span class="mw-headline" id="描述">描述</span></h2>',
+            );
+            const p = $('<p></p>');
+            p.html(valCell.html() ?? '');
+            wrapper.append(p);
+            const firstH2 = root.children('h2').first();
+            if (firstH2.length > 0) {
+              firstH2.before(wrapper);
+            } else {
+              root.append(wrapper);
+            }
+            $(tr).remove();
+            promoted = true;
+          }
+        }
+      });
+    }
+  }
+
+  // Step 3: Extract decoded structured footnotes (`citations[]`)
+  const { citations } = extractCitations($, root, rawPage.source_site);
+
+  // Step 4: Split into unified H2/H3 sections with conservative provenance
   const pageContext: PageContext = {
     sourceSite: rawPage.source_site,
     title: canonicalTitle,
@@ -100,6 +198,7 @@ export function parseWikiPage(rawPage: ProviderRawPage): ParsedPage {
 
   const disambiguation = detectDisambiguation({
     sourceSite: rawPage.source_site,
+    currentTitle: canonicalTitle,
     hasDisambiguationMarker: docMeta.hasDisambiguationMarker,
     totalPlainTextLength,
     sectionCount: sections.length,

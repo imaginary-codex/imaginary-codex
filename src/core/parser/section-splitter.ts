@@ -41,9 +41,11 @@ const STRUCTURAL_WRAPPER_TAGS = new Set([
   'section',
   'article',
   'main',
+  'span',
 ]);
 
-const SKIP_EMPTY_META_HEADINGS = /^(?:references|参考资料|参考文献|navigation|导航)$/i;
+const SKIP_EMPTY_META_HEADINGS =
+  /^(?:references|参考资料|参考文献|参考链接|参考连结|navigation|导航)$/i;
 
 function isFoldContainer($: CheerioAPI, el: TagNode): boolean {
   const tag = el.tagName.toLowerCase();
@@ -55,6 +57,7 @@ function isFoldContainer($: CheerioAPI, el: TagNode): boolean {
     cls.includes('mw-collapsible') ||
     cls.includes('bwiki-fold') ||
     cls.includes('bwiki-collapse') ||
+    cls.includes('ys-collapse-frame') ||
     cls.includes('dialogue-fold')
   );
 }
@@ -172,14 +175,17 @@ function formatNodeToBlocks(
     return [quoted];
   }
 
-  // BWIKI `{{折叠}}` / `<details>` dialogue branch preservation
+  // BWIKI `{{折叠}}` / `.ys-collapse-frame` / `<details>` dialogue branch preservation
   if (isFoldContainer($, el)) {
     const blocks: string[] = [];
     const summaryEl = $el
-      .children('summary, .mw-collapsible-header, .fold-title, .bwiki-fold-title')
+      .children(
+        'summary, .mw-collapsible-header, .fold-title, .bwiki-fold-title, .ys-collapse-name',
+      )
       .first();
+    const titleEl = summaryEl.find('.ys-collapse-title').first();
     const titleText =
-      normalizeInlineText(summaryEl.text()) ||
+      normalizeInlineText(titleEl.length > 0 ? titleEl.text() : summaryEl.text()) ||
       normalizeInlineText($el.attr('data-collapsetext') ?? '') ||
       normalizeInlineText($el.attr('title') ?? '');
 
@@ -188,7 +194,9 @@ function formatNodeToBlocks(
     }
 
     const contentContainer = $el
-      .children('.mw-collapsible-content, .bwiki-fold-content, .fold-content')
+      .children(
+        '.mw-collapsible-content, .bwiki-fold-content, .fold-content, .ys-collapse-content',
+      )
       .first();
     const targetChildren =
       contentContainer.length > 0
@@ -300,7 +308,9 @@ function formatNodeToBlocks(
       $(trEl)
         .children('th, td')
         .each((_cIdx, cellEl) => {
-          const cellText = normalizeInlineText($(cellEl).text());
+          const $cellClone = $(cellEl).clone();
+          $cellClone.find('br').replaceWith(' ');
+          const cellText = normalizeInlineText($cellClone.text());
           if (cellText) {
             cells.push(cellText);
           }
@@ -405,7 +415,10 @@ function analyzeSectionSignals(
       hasBlockquote = true;
     }
 
-    if (isFoldContainer($, el) || $el.find('.mw-collapsible, .bwiki-fold, .bwiki-collapse, details').length > 0) {
+    if (
+      isFoldContainer($, el) ||
+      $el.find('.mw-collapsible, .bwiki-fold, .bwiki-collapse, .ys-collapse-frame, details').length > 0
+    ) {
       hasDialogueBranches = true;
     }
     if (
@@ -418,7 +431,8 @@ function analyzeSectionSignals(
     if (
       ($el.attr('data-transclude') ?? '').length > 0 ||
       ($el.attr('class') ?? '').toLowerCase().includes('transclude') ||
-      $el.find('[data-transclude], .transclude, .book-text').length > 0
+      $el.hasClass('description-wrapper') ||
+      $el.find('[data-transclude], .transclude, .book-text, .description-wrapper').length > 0
     ) {
       hasTranscludedBookBody = true;
     }

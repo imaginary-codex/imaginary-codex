@@ -106,12 +106,22 @@ export function extractCoreEntityToken(query: string): string | null {
   return best;
 }
 
+const NATURAL_LANGUAGE_QUESTION_PATTERN =
+  /[？?]|(?:是什么|为什么|有没有|怎么|哪些|什么样|实装剧情|什么时候)/;
+
 /**
  * Builds a single prefix-trimmed fallback query for Chinese typo tolerance (e.g. `密合之约因` -> `密合之约`).
+ * Restricted to plausible entity-name lengths (4–10 chars) to avoid wasting BWIKI API tokens on long fabricated sentences.
  */
 export function buildChinesePrefixTrim(query: string): string | null {
   const trimmed = query.trim();
-  if (!hasCjk(trimmed) || trimmed.includes(' ') || trimmed.length < 4) {
+  if (
+    !hasCjk(trimmed) ||
+    trimmed.includes(' ') ||
+    trimmed.length < 4 ||
+    trimmed.length > 10 ||
+    NATURAL_LANGUAGE_QUESTION_PATTERN.test(trimmed)
+  ) {
     return null;
   }
   return trimmed.slice(0, trimmed.length - 1);
@@ -424,7 +434,8 @@ export class LoreSearchEngine {
         aliasMatched?.canonical_zh ??
         (hasCjk(normalizedQuery) &&
         !normalizedQuery.includes(' ') &&
-        normalizedQuery.length <= 40
+        normalizedQuery.length <= 18 &&
+        !NATURAL_LANGUAGE_QUESTION_PATTERN.test(normalizedQuery)
           ? normalizedQuery
           : null);
 

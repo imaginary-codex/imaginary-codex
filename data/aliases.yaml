@@ -13,9 +13,48 @@ aliases:
   - canonical_zh: "蒙德·地理"
     canonical_en: "Sal Vindagnyr"
     variants:
+      - "沙尔·芬德尼尔"
+      - "沙尔・芬德尼尔"
       - "芬德尼尔"
       - "芬德尼尔古国"
       - "雪山古国"
+  - canonical_zh: "雪葬的星银"
+    canonical_en: "Snow-Tombed Starsilver"
+    variants:
+      - "星银大剑"
+  - canonical_zh: "公主之匣"
+    canonical_en: "Princess' Box"
+    variants:
+      - "Princess's Box"
+  - canonical_zh: "冰风迷途的勇士"
+    canonical_en: "Blizzard Strayer"
+    variants:
+      - "冰套"
+  - canonical_zh: "万国诸卷拾遗/蒙德"
+    canonical_en: "Ancient Carving"
+    variants:
+      - "龙脊雪山石碑"
+      - "雪山石碑"
+  - canonical_zh: "四执政"
+    canonical_en: "Four Shades"
+    variants:
+      - "四影"
+      - "四个影子"
+  - canonical_zh: "法涅斯"
+    canonical_en: "Primordial One"
+    variants:
+      - "原初之人"
+      - "第一王座"
+  - canonical_zh: "伊斯塔露"
+    canonical_en: "Istaroth"
+    variants:
+      - "时之执政"
+      - "卡伊洛斯"
+      - "常世大神"
+  - canonical_zh: "若娜瓦"
+    canonical_en: "Ronova"
+    variants:
+      - "死之执政"
   - canonical_zh: "密合之约印"
     canonical_en: "Seal of Chymical Marriage"
     variants:

@@ -76,13 +76,26 @@ const BWIKI_NOISE_SELECTORS = [
   '.wikitable.infobox',
   'table.infobox',
   '[data-template="面包屑"]',
+  // Observed real BWIKI site-chrome, toggle badges, hover duplicates, and broken file redlinks
+  '.bg-snm',
+  '.ys-collapse-explain',
+  '.panel-heading .badge',
+  '.itemhover .iteminfo',
+  'a.new[title^="文件:"]',
+  'a.new[title^="File:"]',
+  '.main-line-wrap',
 ].join(', ');
 
 const HIDDEN_STYLE_REGEX =
   /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?:\s*;|$)|font-size\s*:\s*0(?:px|em|rem|%)?(?:\s*;|$))/i;
 
 const BWIKI_NOTICE_BANNER_TEXT_REGEX =
-  /(?:严禁.*内鬼|禁止.*内鬼|禁止发布.*测试服|测试服.*泄露|未公开测试内容.*严禁|剧透提醒.*请勿)/;
+  /(?:严禁.*内鬼|禁止.*内鬼|禁止发布.*测试服|测试服.*泄露|未公开测试内容.*严禁|剧透提醒.*请勿|如果是第一次来，按"Ctrl\+D"可以收藏)/;
+
+const BWIKI_TOOLBAR_TEXT_REGEX = /^阅\s+编\s+刷\s+历(?:\s|$)/;
+
+const RAW_CSS_ONLY_TEXT_REGEX =
+  /^\s*(?:html|body|[.#]?[a-z][a-z0-9_-]*)\s*\{[^{}]*\}\s*$/i;
 
 const BWIKI_TOP_NAV_TEXT_REGEX = /北陆图书馆/;
 
@@ -179,10 +192,28 @@ export function sanitizeContentDom(
   // Step 3: Site-specific noise templates & controls
   if (sourceSite === 'fandom') {
     root.find(FANDOM_NOISE_SELECTORS).remove();
+    // Strip Fandom Change History edit/create UI links (`[Edit History]` / `[Create New History]`)
+    root.find('.change-history-header a[href*="action=edit"]').each((_idx, aEl) => {
+      const parent = $(aEl).parent();
+      const parentText = normalizeInlineText(parent.text());
+      if (/^\[?\s*(?:edit history|create new history)\s*\]?$/i.test(parentText)) {
+        parent.remove();
+      } else {
+        $(aEl).remove();
+      }
+    });
   } else {
     root.find(BWIKI_NOISE_SELECTORS).remove();
 
-    // Remove unlabeled BWIKI top notice banners ("禁内鬼" / "北陆图书馆" top nav tables/divs)
+    // Remove leaked raw-CSS-only `<p>` nodes (e.g. `html { scroll-padding-top: 33.3%; }`)
+    root.children('p').each((_idx, el) => {
+      const text = normalizeInlineText($(el).text());
+      if (text && RAW_CSS_ONLY_TEXT_REGEX.test(text)) {
+        $(el).remove();
+      }
+    });
+
+    // Remove unlabeled BWIKI top notice banners ("禁内鬼" / "北陆图书馆" / "阅 编 刷 历" top toolbar)
     // without touching actual article sections or `未实装` character lists.
     root.children('div, table, aside').each((_idx, el) => {
       if (isDialogueFoldContainer($, el)) {
@@ -195,6 +226,10 @@ export function sanitizeContentDom(
       }
       const text = normalizeInlineText($el.text());
       if (!text) {
+        return;
+      }
+      if (text.length < 300 && BWIKI_TOOLBAR_TEXT_REGEX.test(text)) {
+        $el.remove();
         return;
       }
       if (

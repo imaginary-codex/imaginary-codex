@@ -28,7 +28,7 @@ export const FANDOM_BOOK_NON_LORE_HEADINGS =
   /^(?:location|locations|how to obtain|obtain|availability|overview|summary|notes?|trivia|etymology|gallery|other languages|references|navigation|change history|see also)$/i;
 
 export const FANDOM_ITEM_CANONICAL_LORE_HEADINGS =
-  /^(?:lore|description|story|text|content|flavor text|item description|piece descriptions?|flower of life|plume of death|sands of eon|goblet of eonothem|circlet of logos)$/i;
+  /^(?:lore|description|story|text(?:\s+in\b.*)?|content|flavor text|item description|piece descriptions?|flower of life|plume of death|sands of eon|goblet of eonothem|circlet of logos)$/i;
 
 export const BWIKI_NOTES_TRIVIA_HEADINGS =
   /^(?:注释|注记|考据|杂谈|花絮|彩蛋|琐事|参考|参考资料|参考文献|多语言|其他语言|实装记录|更新记录|版本记录|相关词条|导航|图集|画廊)$/;

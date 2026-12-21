@@ -3,6 +3,7 @@ import { VirtualClock } from '../src/core/http/clock.js';
 import {
   BWIKI_API_MIN_REFILL_INTERVAL_MS,
   createBwikiApiRateLimiter,
+  createBwikiPageRateLimiter,
 } from '../src/core/http/token-bucket.js';
 import { loadRuntimeConfig } from '../src/config/runtime-config.js';
 
@@ -92,5 +93,24 @@ describe('BWIKI API token-bucket rate limiter (G1 locked parameters)', () => {
       IMAGINARY_CODEX_BWIKI_API_INTERVAL_MS: '12000',
     });
     expect(cfgSlow.bwikiApiIntervalMs).toBe(12_000);
+  });
+
+  it('enforces Phase 3 tuned polite token bucket on BWIKI CDN page reads (burst=3, refill=2500ms, minSpacing=1000ms)', async () => {
+    const clock = new VirtualClock(3_000_000);
+    const pageLimiter = createBwikiPageRateLimiter({ clock });
+
+    expect(pageLimiter.capacity).toBe(3);
+    expect(pageLimiter.refillIntervalMs).toBe(2_500);
+    expect(pageLimiter.minSpacingMs).toBe(1_000);
+    expect(pageLimiter.maxConcurrency).toBe(1);
+
+    const ts: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      await pageLimiter.schedule(async () => {
+        ts.push(clock.now());
+      });
+    }
+    // 1st immediate, 2nd +1s, 3rd +2s (burst=3), 4th waits for token refill at +2.5s -> clamped by minSpacing 1s (+3s)
+    expect(ts).toEqual([3_000_000, 3_001_000, 3_002_000, 3_003_000]);
   });
 });

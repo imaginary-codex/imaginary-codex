@@ -59,6 +59,10 @@ const FANDOM_NOISE_SUBPAGE_PATTERNS: Array<{
     allowIfQueryMatches: /tcg|genius invokation/i,
   },
   {
+    pattern: /\/Change History(?:\/|$)/i,
+    allowIfQueryMatches: /change history/i,
+  },
+  {
     pattern: /\((?:Avatar|Meal|Dish|Card|Character Card|Namecard|Furnishing|Dynamic Skin|Shirt|Merchandise)\)$/i,
     allowIfQueryMatches: /avatar|meal|dish|card|namecard|furnishing|skin|shirt|merch/i,
   },
@@ -177,6 +181,19 @@ export class FandomProvider implements LoreProvider {
   private async requestApiJson<T extends { error?: MediaWikiApiError }>(
     params: Record<string, string | number | boolean>,
   ): Promise<T> {
+    // Fast-fail in 0ms when circuit is strictly OPEN (no artificial rate-limiter wait)
+    const preCheck = this.circuitBreaker.getSnapshot('fandom');
+    if (preCheck.state === 'OPEN') {
+      throw new ProviderError({
+        code: 'RATE_LIMITED_COOLDOWN',
+        source: 'fandom',
+        message: `Fandom circuit breaker is open (${preCheck.lastReason ?? 'recent failure'}); retry after ${preCheck.retryAfterSeconds}s.`,
+        retryable: true,
+        retryAfterSeconds: preCheck.retryAfterSeconds,
+        circuitShortCircuit: true,
+      });
+    }
+
     return this.rateLimiter.schedule(async () => {
       const check = this.circuitBreaker.tryAcquire('fandom');
       if (!check.allowed) {
@@ -382,7 +399,7 @@ export class FandomProvider implements LoreProvider {
     const payload = await this.requestApiJson<FandomParseResponse>({
       action: 'parse',
       page: cleanTitle,
-      prop: 'text|sections|revid|categories',
+      prop: 'text|revid|categories',
       redirects: 1,
       disableeditsection: 1,
     });
