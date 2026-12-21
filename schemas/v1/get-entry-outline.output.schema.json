@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://imaginary-codex.dev/schemas/v1/get-entry-outline.output.schema.json",
+  "title": "get_entry_outline Output Schema",
+  "description": "Structured v1 response envelope for the get_entry_outline MCP tool.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "tool",
+    "degraded",
+    "sources_queried",
+    "sources_skipped",
+    "warnings",
+    "error",
+    "data"
+  ],
+  "properties": {
+    "schema_version": {
+      "$ref": "common.schema.json#/$defs/schemaVersion"
+    },
+    "tool": {
+      "type": "string",
+      "const": "get_entry_outline"
+    },
+    "degraded": {
+      "type": "boolean"
+    },
+    "sources_queried": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/sourceSite"
+      },
+      "uniqueItems": true
+    },
+    "sources_skipped": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/skippedSource"
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/warningItem"
+      }
+    },
+    "error": {
+      "oneOf": [
+        { "$ref": "common.schema.json#/$defs/errorObject" },
+        { "type": "null" }
+      ]
+    },
+    "data": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "entry_id",
+            "source_site",
+            "language",
+            "title",
+            "canonical_title",
+            "url",
+            "license",
+            "attribution",
+            "revision_id",
+            "revision_timestamp",
+            "game_version",
+            "categories",
+            "cross_lang_titles",
+            "is_disambiguation",
+            "disambiguation_targets",
+            "lead_summary",
+            "total_estimated_tokens",
+            "sections",
+            "has_change_history",
+            "cache_info"
+          ],
+          "properties": {
+            "entry_id": { "type": "string", "minLength": 1 },
+            "source_site": { "$ref": "common.schema.json#/$defs/sourceSite" },
+            "language": { "$ref": "common.schema.json#/$defs/language" },
+            "title": { "type": "string", "minLength": 1 },
+            "canonical_title": { "type": "string", "minLength": 1 },
+            "url": { "type": "string", "format": "uri" },
+            "license": { "$ref": "common.schema.json#/$defs/licenseId" },
+            "attribution": { "type": "string", "minLength": 1 },
+            "revision_id": { "type": ["integer", "null"] },
+            "revision_timestamp": {
+              "type": ["string", "null"],
+              "format": "date-time"
+            },
+            "game_version": { "type": ["string", "null"] },
+            "categories": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "cross_lang_titles": {
+              "oneOf": [
+                { "$ref": "common.schema.json#/$defs/crossLangTitles" },
+                { "type": "null" }
+              ]
+            },
+            "is_disambiguation": { "type": "boolean" },
+            "disambiguation_targets": {
+              "type": "array",
+              "items": { "$ref": "common.schema.json#/$defs/wikiLinkTarget" }
+            },
+            "lead_summary": { "type": "string", "maxLength": 1500 },
+            "total_estimated_tokens": { "type": "integer", "minimum": 0 },
+            "sections": {
+              "type": "array",
+              "items": { "$ref": "common.schema.json#/$defs/sectionOutlineItem" }
+            },
+            "has_change_history": { "type": "boolean" },
+            "cache_info": {
+              "$ref": "common.schema.json#/$defs/cacheInfo"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

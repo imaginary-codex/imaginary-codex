@@ -1,0 +1,494 @@
+import {
+  type Clock,
+  systemClock,
+} from '../core/http/clock.js';
+import {
+  SessionCircuitBreaker,
+} from '../core/http/circuit-breaker.js';
+import {
+  CompliantHttpClient,
+  HttpTimeoutError,
+} from '../core/http/http-client.js';
+import {
+  createFandomRateLimiter,
+  type TokenBucketRateLimiter,
+} from '../core/http/token-bucket.js';
+import {
+  normalizeInlineText,
+  normalizeWikiTitle,
+  truncateSummary,
+} from '../core/parser/text-utils.js';
+import {
+  ProviderError,
+  type LoreProvider,
+  type ProviderHealthProbe,
+  type ProviderRawPage,
+  type ProviderSearchCandidate,
+} from './types.js';
+
+export const FANDOM_ORIGIN = 'https://genshin-impact.fandom.com';
+export const FANDOM_API_ENDPOINT = `${FANDOM_ORIGIN}/api.php`;
+export const DEFAULT_FANDOM_TIMEOUT_MS = 5_000;
+
+const FANDOM_NOISE_SUBPAGE_PATTERNS: Array<{
+  pattern: RegExp;
+  allowIfQueryMatches: RegExp;
+}> = [
+  {
+    pattern: /\/Voice-Overs(?:\/|$)/i,
+    allowIfQueryMatches: /voice[\s-]*over/i,
+  },
+  {
+    pattern: /\/Gallery(?:\/|$)/i,
+    allowIfQueryMatches: /gallery/i,
+  },
+  {
+    pattern: /\/Media(?:\/|$)/i,
+    allowIfQueryMatches: /media/i,
+  },
+  {
+    pattern: /\/Outfits?(?:\/|$)/i,
+    allowIfQueryMatches: /outfit/i,
+  },
+  {
+    pattern: /\/Companion(?:\/|$)/i,
+    allowIfQueryMatches: /companion/i,
+  },
+  {
+    pattern: /\/TCG(?:\/|$)/i,
+    allowIfQueryMatches: /tcg|genius invokation/i,
+  },
+  {
+    pattern: /\((?:Avatar|Meal|Dish|Card|Character Card|Namecard|Furnishing|Dynamic Skin|Shirt|Merchandise)\)$/i,
+    allowIfQueryMatches: /avatar|meal|dish|card|namecard|furnishing|skin|shirt|merch/i,
+  },
+  {
+    pattern: /(?:^|\/)(?:Avatar|Meal|Shirt)(?:\/|$)/i,
+    allowIfQueryMatches: /avatar|meal|shirt/i,
+  },
+];
+
+interface MediaWikiSearchItem {
+  title?: string;
+  snippet?: string;
+  timestamp?: string;
+}
+
+interface MediaWikiApiError {
+  code?: string;
+  info?: string;
+}
+
+interface FandomSearchResponse {
+  error?: MediaWikiApiError;
+  query?: {
+    search?: MediaWikiSearchItem[];
+  };
+}
+
+interface FandomParseCategory {
+  category?: string;
+  '*'?: string;
+  hidden?: boolean;
+}
+
+interface FandomParseResponse {
+  error?: MediaWikiApiError;
+  parse?: {
+    title?: string;
+    pageid?: number;
+    revid?: number;
+    text?: string | { '*'?: string };
+    wikitext?: string | { '*'?: string };
+    categories?: FandomParseCategory[];
+  };
+}
+
+interface FandomSiteInfoResponse {
+  error?: MediaWikiApiError;
+  query?: {
+    general?: {
+      sitename?: string;
+    };
+  };
+}
+
+export interface FandomProviderOptions {
+  httpClient: CompliantHttpClient;
+  circuitBreaker: SessionCircuitBreaker;
+  rateLimiter?: TokenBucketRateLimiter;
+  timeoutMs?: number;
+  clock?: Clock;
+}
+
+export function buildFandomPageUrl(title: string): string {
+  const normalized = normalizeWikiTitle(title).replace(/ /g, '_');
+  const encoded = normalized
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+  return `${FANDOM_ORIGIN}/wiki/${encoded}`;
+}
+
+export function isFandomNoiseTitle(title: string, query: string): boolean {
+  for (const rule of FANDOM_NOISE_SUBPAGE_PATTERNS) {
+    if (rule.pattern.test(title) && !rule.allowIfQueryMatches.test(query)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stripSnippetHtml(raw: string): string {
+  const plain = raw
+    .replace(/<[^>]+>/g, '')
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;/g, "'")
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
+  return truncateSummary(normalizeInlineText(plain), 480);
+}
+
+/**
+ * Fandom Genshin Impact Wiki adapter (`/api.php`).
+ * Enforces 5s fast-fail timeout, polite single-concurrency rate limiting,
+ * honest User-Agent with zero Referer, and session-level circuit breaker cooldown.
+ */
+export class FandomProvider implements LoreProvider {
+  public readonly sourceSite = 'fandom' as const;
+  public readonly language = 'en' as const;
+
+  private readonly httpClient: CompliantHttpClient;
+  private readonly circuitBreaker: SessionCircuitBreaker;
+  private readonly rateLimiter: TokenBucketRateLimiter;
+  private readonly timeoutMs: number;
+  private readonly clock: Clock;
+
+  constructor(options: FandomProviderOptions) {
+    this.httpClient = options.httpClient;
+    this.circuitBreaker = options.circuitBreaker;
+    this.clock = options.clock ?? systemClock;
+    this.rateLimiter =
+      options.rateLimiter ?? createFandomRateLimiter({ clock: this.clock });
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_FANDOM_TIMEOUT_MS;
+  }
+
+  private async requestApiJson<T extends { error?: MediaWikiApiError }>(
+    params: Record<string, string | number | boolean>,
+  ): Promise<T> {
+    return this.rateLimiter.schedule(async () => {
+      const check = this.circuitBreaker.tryAcquire('fandom');
+      if (!check.allowed) {
+        throw new ProviderError({
+          code: 'RATE_LIMITED_COOLDOWN',
+          source: 'fandom',
+          message: `Fandom circuit breaker is open (${check.lastReason ?? 'recent failure'}); retry after ${check.retryAfterSeconds}s.`,
+          retryable: true,
+          retryAfterSeconds: check.retryAfterSeconds,
+          circuitShortCircuit: true,
+        });
+      }
+
+      let response;
+      try {
+        response = await this.httpClient.getMediaWikiApi(
+          FANDOM_API_ENDPOINT,
+          params,
+          { timeoutMs: this.timeoutMs },
+        );
+      } catch (err) {
+        if (err instanceof HttpTimeoutError) {
+          this.circuitBreaker.recordFailure('fandom', 'timeout');
+          const snap = this.circuitBreaker.getSnapshot('fandom');
+          throw new ProviderError({
+            code: 'SOURCE_TIMEOUT',
+            source: 'fandom',
+            message: `Fandom request timed out after ${this.timeoutMs}ms.`,
+            retryable: true,
+            retryAfterSeconds: snap.retryAfterSeconds,
+          });
+        }
+        this.circuitBreaker.recordFailure('fandom', 'network_error');
+        const snap = this.circuitBreaker.getSnapshot('fandom');
+        throw new ProviderError({
+          code: 'SOURCE_TIMEOUT',
+          source: 'fandom',
+          message: `Fandom network error: ${err instanceof Error ? err.message : String(err)}`,
+          retryable: true,
+          retryAfterSeconds: snap.retryAfterSeconds,
+        });
+      }
+
+      if (response.status === 403) {
+        this.circuitBreaker.recordFailure('fandom', 'http_403');
+        const snap = this.circuitBreaker.getSnapshot('fandom');
+        throw new ProviderError({
+          code: 'WAF_BLOCKED',
+          source: 'fandom',
+          message: 'Fandom returned HTTP 403; entering session cooldown.',
+          retryable: false,
+          status: 403,
+          retryAfterSeconds: snap.retryAfterSeconds,
+        });
+      }
+
+      if (response.status === 429) {
+        this.circuitBreaker.recordFailure('fandom', 'http_429');
+        const snap = this.circuitBreaker.getSnapshot('fandom');
+        throw new ProviderError({
+          code: 'RATE_LIMITED_COOLDOWN',
+          source: 'fandom',
+          message: 'Fandom returned HTTP 429; entering session cooldown.',
+          retryable: true,
+          status: 429,
+          retryAfterSeconds: snap.retryAfterSeconds,
+        });
+      }
+
+      if (response.status === 404) {
+        this.circuitBreaker.recordSuccess('fandom');
+        throw new ProviderError({
+          code: 'NOT_FOUND',
+          source: 'fandom',
+          message: 'Fandom entry not found (HTTP 404).',
+          retryable: false,
+          status: 404,
+        });
+      }
+
+      if (response.status < 200 || response.status >= 300) {
+        this.circuitBreaker.recordFailure('fandom', `http_${response.status}`);
+        const snap = this.circuitBreaker.getSnapshot('fandom');
+        throw new ProviderError({
+          code: 'SOURCE_TIMEOUT',
+          source: 'fandom',
+          message: `Fandom returned unexpected HTTP ${response.status}.`,
+          retryable: true,
+          status: response.status,
+          retryAfterSeconds: snap.retryAfterSeconds,
+        });
+      }
+
+      let parsed: T;
+      try {
+        parsed = JSON.parse(response.body) as T;
+      } catch {
+        this.circuitBreaker.recordFailure('fandom', 'invalid_json');
+        throw new ProviderError({
+          code: 'PARSE_ERROR',
+          source: 'fandom',
+          message: 'Fandom API returned malformed JSON.',
+          retryable: false,
+        });
+      }
+
+      if (parsed.error) {
+        const mwCode = parsed.error.code ?? '';
+        if (mwCode === 'missingtitle' || mwCode === 'nosuchpageid') {
+          this.circuitBreaker.recordSuccess('fandom');
+          throw new ProviderError({
+            code: 'NOT_FOUND',
+            source: 'fandom',
+            message: parsed.error.info ?? 'Fandom page does not exist.',
+            retryable: false,
+          });
+        }
+        if (mwCode === 'maxlag' || mwCode === 'ratelimited') {
+          this.circuitBreaker.recordFailure('fandom', mwCode);
+          const snap = this.circuitBreaker.getSnapshot('fandom');
+          throw new ProviderError({
+            code: 'RATE_LIMITED_COOLDOWN',
+            source: 'fandom',
+            message: parsed.error.info ?? `Fandom API reported ${mwCode}.`,
+            retryable: true,
+            retryAfterSeconds: snap.retryAfterSeconds,
+          });
+        }
+        this.circuitBreaker.recordSuccess('fandom');
+        throw new ProviderError({
+          code: 'PARSE_ERROR',
+          source: 'fandom',
+          message: parsed.error.info ?? `Fandom API error: ${mwCode}`,
+          retryable: false,
+        });
+      }
+
+      this.circuitBreaker.recordSuccess('fandom');
+      return parsed;
+    });
+  }
+
+  public async search(
+    query: string,
+    limit: number,
+  ): Promise<ProviderSearchCandidate[]> {
+    const cleanQuery = normalizeInlineText(query);
+    if (!cleanQuery) {
+      return [];
+    }
+
+    const fetchLimit = Math.min(50, Math.max(15, limit * 3));
+    const payload = await this.requestApiJson<FandomSearchResponse>({
+      action: 'query',
+      list: 'search',
+      srnamespace: 0,
+      srlimit: fetchLimit,
+      srsearch: cleanQuery,
+    });
+
+    const rawItems = payload.query?.search ?? [];
+    const results: ProviderSearchCandidate[] = [];
+
+    for (const item of rawItems) {
+      const title = item.title ? normalizeWikiTitle(item.title) : '';
+      if (!title) {
+        continue;
+      }
+      if (isFandomNoiseTitle(title, cleanQuery)) {
+        continue;
+      }
+      results.push({
+        title,
+        url: buildFandomPageUrl(title),
+        snippet: stripSnippetHtml(item.snippet ?? ''),
+        source_site: 'fandom',
+        language: 'en',
+        revision_id: null,
+        revision_timestamp:
+          item.timestamp && item.timestamp.trim().length > 0
+            ? item.timestamp.trim()
+            : null,
+      });
+      if (results.length >= limit) {
+        break;
+      }
+    }
+
+    return results;
+  }
+
+  public async fetchPage(title: string): Promise<ProviderRawPage> {
+    const cleanTitle = normalizeWikiTitle(title);
+    if (!cleanTitle) {
+      throw new ProviderError({
+        code: 'INVALID_INPUT',
+        source: 'fandom',
+        message: 'Fandom page title must not be empty.',
+        retryable: false,
+      });
+    }
+
+    const payload = await this.requestApiJson<FandomParseResponse>({
+      action: 'parse',
+      page: cleanTitle,
+      prop: 'text|sections|revid|categories',
+      redirects: 1,
+      disableeditsection: 1,
+    });
+
+    const parseObj = payload.parse;
+    if (!parseObj) {
+      throw new ProviderError({
+        code: 'PARSE_ERROR',
+        source: 'fandom',
+        message: `Fandom parse payload missing for "${cleanTitle}".`,
+        retryable: false,
+      });
+    }
+
+    const html =
+      typeof parseObj.text === 'string'
+        ? parseObj.text
+        : (parseObj.text?.['*'] ?? '');
+
+    const wikitext =
+      typeof parseObj.wikitext === 'string'
+        ? parseObj.wikitext
+        : (parseObj.wikitext?.['*'] ?? null);
+
+    const canonicalTitle = normalizeWikiTitle(parseObj.title ?? cleanTitle);
+    const categories = (parseObj.categories ?? [])
+      .filter((c) => !c.hidden)
+      .map((c) => normalizeWikiTitle(c.category ?? c['*'] ?? ''))
+      .filter(Boolean);
+
+    return {
+      title: cleanTitle,
+      canonical_title: canonicalTitle,
+      url: buildFandomPageUrl(canonicalTitle),
+      source_site: 'fandom',
+      language: 'en',
+      html,
+      wikitext,
+      revision_id:
+        typeof parseObj.revid === 'number' && Number.isInteger(parseObj.revid)
+          ? parseObj.revid
+          : null,
+      revision_timestamp: null,
+      categories,
+      fetched_at: new Date(this.clock.now()).toISOString(),
+    };
+  }
+
+  public async probeHealth(): Promise<ProviderHealthProbe> {
+    const started = this.clock.now();
+    try {
+      const response = await this.httpClient.getMediaWikiApi(
+        FANDOM_API_ENDPOINT,
+        {
+          action: 'query',
+          meta: 'siteinfo',
+          siprop: 'general',
+        },
+        { timeoutMs: this.timeoutMs },
+      );
+      const latencyMs = Math.max(0, this.clock.now() - started);
+
+      if (response.status >= 200 && response.status < 300) {
+        let sitename = 'Fandom';
+        try {
+          const json = JSON.parse(response.body) as FandomSiteInfoResponse;
+          if (json.query?.general?.sitename) {
+            sitename = json.query.general.sitename;
+          }
+        } catch {
+          // Ignore optional sitename parsing
+        }
+        return {
+          source: 'fandom',
+          ok: true,
+          status: response.status,
+          latencyMs,
+          message: `Reachable (${sitename}, HTTP ${response.status})`,
+        };
+      }
+
+      return {
+        source: 'fandom',
+        ok: false,
+        status: response.status,
+        latencyMs,
+        errorCode:
+          response.status === 403
+            ? 'WAF_BLOCKED'
+            : response.status === 429
+              ? 'RATE_LIMITED_COOLDOWN'
+              : 'SOURCE_TIMEOUT',
+        message: `HTTP ${response.status} from Fandom API`,
+      };
+    } catch (err) {
+      const latencyMs = Math.max(0, this.clock.now() - started);
+      const isTimeout = err instanceof HttpTimeoutError;
+      return {
+        source: 'fandom',
+        ok: false,
+        latencyMs,
+        errorCode: 'SOURCE_TIMEOUT',
+        message: isTimeout
+          ? `Timed out after ${this.timeoutMs}ms`
+          : `Network error: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+}

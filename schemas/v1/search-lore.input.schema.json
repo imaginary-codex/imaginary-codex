@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://imaginary-codex.dev/schemas/v1/search-lore.input.schema.json",
+  "title": "search_lore Input Schema",
+  "description": "Input parameters for the search_lore MCP tool (self-contained for broad MCP client compatibility).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["query"],
+  "properties": {
+    "query": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Entity name, book title, quest name, artifact/weapon name, or lore keyword in Chinese or English."
+    },
+    "lang": {
+      "type": "string",
+      "enum": ["zh", "en", "both"],
+      "default": "both",
+      "description": "Target wiki language scope. Defaults to 'both' subject to user source configuration and session health."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 15,
+      "default": 5,
+      "description": "Maximum number of ranked candidate entries to return."
+    },
+    "include_top_outline": {
+      "type": "boolean",
+      "default": true,
+      "description": "When the top-1 match has high confidence, optionally attach a lightweight section outline and lead summary to save a follow-up outline call."
+    }
+  }
+}

@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://imaginary-codex.dev/schemas/v1/envelope.schema.json",
+  "title": "Imaginary Codex v1 Response Envelope",
+  "description": "Generic self-describing response envelope shared across all imaginary-codex v1 MCP tools and downstream consumers.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "tool",
+    "degraded",
+    "sources_queried",
+    "sources_skipped",
+    "warnings",
+    "error",
+    "data"
+  ],
+  "properties": {
+    "schema_version": {
+      "$ref": "common.schema.json#/$defs/schemaVersion"
+    },
+    "tool": {
+      "type": "string",
+      "enum": [
+        "search_lore",
+        "get_entry_outline",
+        "read_entry_sections",
+        "find_lore_relations"
+      ]
+    },
+    "degraded": {
+      "type": "boolean",
+      "description": "True if one or more configured sources were unavailable, timed out, or in cooldown during this call."
+    },
+    "sources_queried": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/sourceSite"
+      },
+      "uniqueItems": true
+    },
+    "sources_skipped": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/skippedSource"
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/warningItem"
+      }
+    },
+    "error": {
+      "oneOf": [
+        { "$ref": "common.schema.json#/$defs/errorObject" },
+        { "type": "null" }
+      ]
+    },
+    "data": {
+      "type": ["object", "null"]
+    }
+  }
+}

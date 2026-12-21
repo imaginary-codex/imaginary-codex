@@ -1,0 +1,150 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://imaginary-codex.dev/schemas/v1/read-entry-sections.output.schema.json",
+  "title": "read_entry_sections Output Schema",
+  "description": "Structured v1 response envelope for the read_entry_sections MCP tool.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "tool",
+    "degraded",
+    "sources_queried",
+    "sources_skipped",
+    "warnings",
+    "error",
+    "data"
+  ],
+  "properties": {
+    "schema_version": {
+      "$ref": "common.schema.json#/$defs/schemaVersion"
+    },
+    "tool": {
+      "type": "string",
+      "const": "read_entry_sections"
+    },
+    "degraded": {
+      "type": "boolean"
+    },
+    "sources_queried": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/sourceSite"
+      },
+      "uniqueItems": true
+    },
+    "sources_skipped": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/skippedSource"
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/warningItem"
+      }
+    },
+    "error": {
+      "oneOf": [
+        { "$ref": "common.schema.json#/$defs/errorObject" },
+        { "type": "null" }
+      ]
+    },
+    "data": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "entry_id",
+            "source_site",
+            "language",
+            "title",
+            "canonical_title",
+            "url",
+            "license",
+            "attribution",
+            "revision_id",
+            "revision_timestamp",
+            "game_version",
+            "cross_lang_titles",
+            "token_budget",
+            "pagination",
+            "sections",
+            "citations",
+            "change_history",
+            "cache_info"
+          ],
+          "properties": {
+            "entry_id": { "type": "string", "minLength": 1 },
+            "source_site": { "$ref": "common.schema.json#/$defs/sourceSite" },
+            "language": { "$ref": "common.schema.json#/$defs/language" },
+            "title": { "type": "string", "minLength": 1 },
+            "canonical_title": { "type": "string", "minLength": 1 },
+            "url": { "type": "string", "format": "uri" },
+            "license": { "$ref": "common.schema.json#/$defs/licenseId" },
+            "attribution": { "type": "string", "minLength": 1 },
+            "revision_id": { "type": ["integer", "null"] },
+            "revision_timestamp": {
+              "type": ["string", "null"],
+              "format": "date-time"
+            },
+            "game_version": { "type": ["string", "null"] },
+            "cross_lang_titles": {
+              "oneOf": [
+                { "$ref": "common.schema.json#/$defs/crossLangTitles" },
+                { "type": "null" }
+              ]
+            },
+            "token_budget": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "requested",
+                "applied_cap",
+                "estimated_returned",
+                "truncated"
+              ],
+              "properties": {
+                "requested": { "type": "integer", "minimum": 500 },
+                "applied_cap": { "type": "integer", "minimum": 500, "maximum": 6000 },
+                "estimated_returned": { "type": "integer", "minimum": 0 },
+                "truncated": { "type": "boolean" }
+              }
+            },
+            "pagination": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["has_more", "next_cursor", "window_mode"],
+              "properties": {
+                "has_more": { "type": "boolean" },
+                "next_cursor": { "type": ["string", "null"] },
+                "window_mode": {
+                  "type": "string",
+                  "enum": ["sections", "keyword_window", "subsection_window"]
+                }
+              }
+            },
+            "sections": {
+              "type": "array",
+              "items": { "$ref": "common.schema.json#/$defs/sectionContentItem" }
+            },
+            "citations": {
+              "type": "array",
+              "items": { "$ref": "common.schema.json#/$defs/citationItem" }
+            },
+            "change_history": {
+              "type": "array",
+              "items": { "$ref": "common.schema.json#/$defs/changeHistoryItem" }
+            },
+            "cache_info": {
+              "$ref": "common.schema.json#/$defs/cacheInfo"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

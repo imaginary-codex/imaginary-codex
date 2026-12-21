@@ -1,0 +1,37 @@
+# Pure entity name & common typo mapping (zero game text or lore quotes).
+# Used for deterministic ZH <-> EN canonical title resolution before issuing remote searches.
+
+version: 1
+game: genshin
+
+aliases:
+  - canonical_zh: "日月前事"
+    canonical_en: "Before Sun and Moon"
+    variants:
+      - "白夜国馆藏·日月前事"
+      - "Before Sun & Moon"
+  - canonical_zh: "蒙德·地理"
+    canonical_en: "Sal Vindagnyr"
+    variants:
+      - "芬德尼尔"
+      - "芬德尼尔古国"
+      - "雪山古国"
+  - canonical_zh: "密合之约印"
+    canonical_en: "Seal of Chymical Marriage"
+    variants:
+      - "密合之约因"
+      - "密合之约"
+      - "Seal of Binding"
+  - canonical_zh: "大慈树王"
+    canonical_en: "Greater Lord Rukkhadevata"
+    variants:
+      - "Rukkhadevata"
+      - "大慈树王"
+  - canonical_zh: "意识之舟所至之处"
+    canonical_en: "Where the Boat of Consciousness Lies"
+    variants:
+      - "意识之舟"
+  - canonical_zh: "白夜国馆藏"
+    canonical_en: "The Byakuyakoku Collection"
+    variants:
+      - "Byakuyakoku Collection"

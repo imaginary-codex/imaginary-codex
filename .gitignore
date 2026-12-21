@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+*.tsbuildinfo
+
+# Local caches & private real-page snapshots (never commit upstream wiki snapshots)
+.local-snapshots/
+.cache/
+tmp/
+
+# Environment & OS files
+.env
+.env.*
+.DS_Store
+Thumbs.db
+
+# Coverage & test artifacts
+coverage/
+*.log

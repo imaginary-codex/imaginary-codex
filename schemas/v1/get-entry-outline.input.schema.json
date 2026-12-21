@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://imaginary-codex.dev/schemas/v1/get-entry-outline.input.schema.json",
+  "title": "get_entry_outline Input Schema",
+  "description": "Input parameters for the get_entry_outline MCP tool (self-contained for broad MCP client compatibility).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["title", "source"],
+  "properties": {
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Exact wiki entry title (from search_lore or known canonical title)."
+    },
+    "source": {
+      "type": "string",
+      "enum": ["bwiki", "fandom"],
+      "description": "Target wiki source for this entry."
+    },
+    "include_cross_lang": {
+      "type": "boolean",
+      "default": true,
+      "description": "Whether to extract cross-language official titles when available."
+    }
+  }
+}
