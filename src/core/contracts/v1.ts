@@ -14,32 +14,58 @@ export type Provenance =
 
 export type LicenseId = 'CC-BY-NC-SA-4.0' | 'CC-BY-SA-3.0';
 
-export type ToolName =
-  | 'search_lore'
-  | 'get_entry_outline'
-  | 'read_entry_sections'
-  | 'find_lore_relations';
+export const TOOL_NAMES = [
+  'search_lore',
+  'get_entry_outline',
+  'read_entry_sections',
+  'find_lore_relations',
+] as const;
 
-export type ErrorCode =
-  | 'SOURCE_TIMEOUT'
-  | 'RATE_LIMITED_COOLDOWN'
-  | 'WAF_BLOCKED'
-  | 'NOT_FOUND'
-  | 'AMBIGUOUS_DISAMBIGUATION'
-  | 'INVALID_INPUT'
-  | 'PATH_BLOCKED_BY_WHITELIST'
-  | 'PARSE_ERROR'
-  | 'ALL_SOURCES_UNAVAILABLE';
+export type ToolName = (typeof TOOL_NAMES)[number];
 
-export type WarningCode =
-  | 'SOURCE_DEGRADED'
-  | 'CIRCUIT_BREAKER_OPEN'
-  | 'CACHE_STALENESS_NOTICE'
-  | 'CONTENT_TRUNCATED_BY_BUDGET'
-  | 'PROVENANCE_CONSERVATIVELY_DOWNGRADED'
-  | 'LOW_CONFIDENCE_CROSS_LANG'
-  | 'DISAMBIGUATION_DETECTED'
-  | 'BWIKI_API_COOLDOWN_ACTIVE';
+export const ENTRY_TYPES = [
+  'book',
+  'weapon',
+  'artifact',
+  'quest',
+  'character',
+  'location',
+  'item',
+  'other',
+] as const;
+
+export type EntryType = (typeof ENTRY_TYPES)[number];
+
+export const ERROR_CODES = [
+  'SOURCE_TIMEOUT',
+  'RATE_LIMITED_COOLDOWN',
+  'WAF_BLOCKED',
+  'NOT_FOUND',
+  'AMBIGUOUS_DISAMBIGUATION',
+  'INVALID_INPUT',
+  'PATH_BLOCKED_BY_WHITELIST',
+  'PARSE_ERROR',
+  'ALL_SOURCES_UNAVAILABLE',
+] as const;
+
+export type ErrorCode = (typeof ERROR_CODES)[number];
+
+export const WARNING_CODES = [
+  'SOURCE_DEGRADED',
+  'CIRCUIT_BREAKER_OPEN',
+  'CACHE_STALENESS_NOTICE',
+  'CONTENT_TRUNCATED_BY_BUDGET',
+  'PROVENANCE_CONSERVATIVELY_DOWNGRADED',
+  'LOW_CONFIDENCE_CROSS_LANG',
+  'DISAMBIGUATION_DETECTED',
+  'BWIKI_API_COOLDOWN_ACTIVE',
+  'CACHE_MEMORY_FALLBACK_ACTIVE',
+  'NO_SEARCH_MATCH',
+  'NO_KEYWORD_MATCH',
+  'SHORT_ENTRY_BODY_IN_SUBSECTION',
+] as const;
+
+export type WarningCode = (typeof WARNING_CODES)[number];
 
 export interface WarningItem {
   code: WarningCode;
@@ -76,10 +102,20 @@ export interface CrossLangTitles {
   confidence?: 'high' | 'medium' | 'low';
 }
 
+export interface BilingualAnchor {
+  zh: string | null;
+  en: string | null;
+  source: 'fandom_other_languages' | 'alias_registry' | 'none';
+  bwiki_url?: string | null;
+  fandom_url?: string | null;
+  section_hint?: string | null;
+}
+
 export interface WikiLinkTarget {
   label: string;
   target_title: string;
   target_section?: string | null;
+  section_id?: string | null;
   source_site: SourceSite;
   url: string;
 }
@@ -94,6 +130,8 @@ export interface CitationItem {
 export interface ChangeHistoryItem {
   version: string;
   summary: string;
+  category?: 'release' | 'text_revision' | 'lore_update' | 'other';
+  numeric_version?: number[];
 }
 
 export interface SectionOutlineItem {
@@ -140,6 +178,7 @@ export interface ResponseEnvelope<TData, TTool extends ToolName = ToolName> {
   warnings: WarningItem[];
   error: ErrorObject | null;
   data: TData | null;
+  duration_ms?: number;
 }
 
 // --- search_lore ---
@@ -149,12 +188,14 @@ export interface SearchLoreInput {
   lang?: 'zh' | 'en' | 'both';
   limit?: number;
   include_top_outline?: boolean;
+  entry_types?: EntryType[];
 }
 
 export interface AliasMatchInfo {
   matched_from: string;
   canonical_zh?: string | null;
   canonical_en?: string | null;
+  section_hint?: string | null;
 }
 
 export interface FallbackAppliedInfo {
@@ -195,6 +236,13 @@ export interface TopEntryPreview {
   game_version: string | null;
   revision_id: number | null;
   revision_timestamp: string | null;
+  total_sections?: number;
+  sections_truncated?: boolean;
+}
+
+export interface ZeroMatchDiagnostics {
+  checked_scope: string;
+  suggestions: string[];
 }
 
 export interface SearchLoreData {
@@ -203,6 +251,12 @@ export interface SearchLoreData {
   fallback_applied: FallbackAppliedInfo;
   results: SearchResultItem[];
   top_entry_preview: TopEntryPreview | null;
+  original_query?: string;
+  effective_query?: string;
+  dropped_terms?: string[];
+  search_scope?: 'title_and_body' | 'direct_title_only' | 'alias_redirect';
+  bilingual_anchor?: BilingualAnchor | null;
+  zero_match_diagnostics?: ZeroMatchDiagnostics | null;
   cache_info: CacheInfo;
 }
 
@@ -214,6 +268,8 @@ export interface GetEntryOutlineInput {
   title: string;
   source: SourceSite;
   include_cross_lang?: boolean;
+  filter_keyword?: string;
+  include_h3?: boolean;
 }
 
 export interface GetEntryOutlineData {
@@ -236,6 +292,9 @@ export interface GetEntryOutlineData {
   total_estimated_tokens: number;
   sections: SectionOutlineItem[];
   has_change_history: boolean;
+  total_sections?: number;
+  h3_collapsed?: boolean;
+  entry_type?: EntryType;
   cache_info: CacheInfo;
 }
 
@@ -250,11 +309,15 @@ export interface ReadEntrySectionsInput {
   title: string;
   source: SourceSite;
   section_ids?: string[];
+  section_headings?: string[];
   keyword?: string;
   cursor?: string;
   max_tokens?: number;
   include_citations?: boolean;
   include_change_history?: boolean;
+  include_internal_links?: boolean;
+  max_bytes?: number;
+  auto_expand_short_entry?: boolean;
 }
 
 export interface TokenBudget {
@@ -268,6 +331,14 @@ export interface PaginationInfo {
   has_more: boolean;
   next_cursor: string | null;
   window_mode: 'sections' | 'keyword_window' | 'subsection_window';
+}
+
+export interface KeywordMatchInfo {
+  query: string;
+  matched_terms: string[];
+  matched_lines: number;
+  windows_returned: number;
+  truncated: boolean;
 }
 
 export interface ReadEntrySectionsData {
@@ -288,12 +359,79 @@ export interface ReadEntrySectionsData {
   sections: SectionContentItem[];
   citations: CitationItem[];
   change_history: ChangeHistoryItem[];
+  response_bytes?: number;
+  keyword_match_info?: KeywordMatchInfo | null;
+  short_entry_hint?: string | null;
   cache_info: CacheInfo;
 }
 
 export type ReadEntrySectionsOutput = ResponseEnvelope<
   ReadEntrySectionsData,
   'read_entry_sections'
+>;
+
+// --- find_lore_relations (v0.2) ---
+
+export type RelationSignal =
+  | 'backlink_and_mention'
+  | 'backlink_only'
+  | 'mention_only'
+  | 'co_occurrence';
+
+export type RelationStrategy =
+  | 'fandom_other_languages_anchor'
+  | 'alias_registry_anchor'
+  | 'fandom_backlinks_intersection'
+  | 'bwiki_low_degree_backlinks'
+  | 'bwiki_search_primary_high_degree'
+  | 'bwiki_search_fallback_no_exact_page'
+  | 'co_occurrence_cross_check';
+
+export interface FindLoreRelationsInput {
+  entity: string;
+  co_entity?: string;
+  lang?: 'zh' | 'en' | 'both';
+  entry_types?: EntryType[];
+  limit?: number;
+}
+
+export interface RelationItem {
+  entry_id: string;
+  title: string;
+  source_site: SourceSite;
+  language: Language;
+  url: string;
+  license: LicenseId;
+  attribution: string;
+  entry_type: EntryType;
+  relation_signal: RelationSignal;
+  confidence: 'high' | 'medium' | 'low';
+  snippet: string;
+  cross_lang_titles: CrossLangTitles | null;
+  co_entity_matched: boolean;
+}
+
+export interface CoOccurrenceSummary {
+  co_entity: string;
+  checked_sources: SourceSite[];
+  matched_count: number;
+  high_confidence_titles: string[];
+}
+
+export interface FindLoreRelationsData {
+  entity: string;
+  co_entity: string | null;
+  bilingual_anchor: BilingualAnchor | null;
+  strategy_used: RelationStrategy[];
+  relations: RelationItem[];
+  co_occurrence_summary: CoOccurrenceSummary | null;
+  noise_filtered_count: number;
+  cache_info: CacheInfo;
+}
+
+export type FindLoreRelationsOutput = ResponseEnvelope<
+  FindLoreRelationsData,
+  'find_lore_relations'
 >;
 
 // --- Site Metadata & Envelope Helpers ---
@@ -333,6 +471,7 @@ export function createEnvelope<TData, TTool extends ToolName>(params: {
   sources_skipped?: SkippedSource[];
   warnings?: WarningItem[];
   error?: ErrorObject | null;
+  duration_ms?: number;
 }): ResponseEnvelope<TData, TTool> {
   return {
     schema_version: SCHEMA_VERSION,
@@ -343,5 +482,8 @@ export function createEnvelope<TData, TTool extends ToolName>(params: {
     warnings: params.warnings ?? [],
     error: params.error ?? null,
     data: params.data,
+    ...(params.duration_ms !== undefined
+      ? { duration_ms: Math.max(0, Math.round(params.duration_ms)) }
+      : {}),
   };
 }

@@ -112,6 +112,11 @@ export class BwikiProvider implements LoreProvider {
   private readonly pageTimeoutMs: number;
   private readonly apiTimeoutMs: number;
   private readonly clock: Clock;
+  private readonly inFlightSearches = new Map<
+    string,
+    Promise<ProviderSearchCandidate[]>
+  >();
+  private readonly inFlightPages = new Map<string, Promise<ProviderRawPage>>();
 
   constructor(options: BwikiProviderOptions) {
     this.httpClient = options.httpClient;
@@ -128,6 +133,34 @@ export class BwikiProvider implements LoreProvider {
       createBwikiPageRateLimiter({ clock: this.clock });
     this.pageTimeoutMs = options.pageTimeoutMs ?? DEFAULT_BWIKI_PAGE_TIMEOUT_MS;
     this.apiTimeoutMs = options.apiTimeoutMs ?? DEFAULT_BWIKI_API_TIMEOUT_MS;
+  }
+
+  private assertPageCircuitNotOpen(): void {
+    const preCheck = this.circuitBreaker.getSnapshot('bwiki_page');
+    if (preCheck.state === 'OPEN') {
+      throw new ProviderError({
+        code: 'RATE_LIMITED_COOLDOWN',
+        source: 'bwiki',
+        message: `BWIKI page circuit breaker is open (${preCheck.lastReason ?? 'recent limit'}); retry after ${preCheck.retryAfterSeconds}s.`,
+        retryable: true,
+        retryAfterSeconds: preCheck.retryAfterSeconds,
+        circuitShortCircuit: true,
+      });
+    }
+  }
+
+  private assertApiCircuitNotOpen(): void {
+    const preCheck = this.circuitBreaker.getSnapshot('bwiki_api');
+    if (preCheck.state === 'OPEN') {
+      throw new ProviderError({
+        code: 'RATE_LIMITED_COOLDOWN',
+        source: 'bwiki',
+        message: `BWIKI API cooldown active (${preCheck.lastReason ?? 'rate limit'}); retry after ${preCheck.retryAfterSeconds}s.`,
+        retryable: true,
+        retryAfterSeconds: preCheck.retryAfterSeconds,
+        circuitShortCircuit: true,
+      });
+    }
   }
 
   /**
@@ -150,20 +183,18 @@ export class BwikiProvider implements LoreProvider {
       });
     }
 
-    // Fast-fail in 0ms when circuit is strictly OPEN (no artificial rate-limiter wait)
-    const preCheck = this.circuitBreaker.getSnapshot('bwiki_page');
-    if (preCheck.state === 'OPEN') {
-      throw new ProviderError({
-        code: 'RATE_LIMITED_COOLDOWN',
-        source: 'bwiki',
-        message: `BWIKI page circuit breaker is open (${preCheck.lastReason ?? 'recent limit'}); retry after ${preCheck.retryAfterSeconds}s.`,
-        retryable: true,
-        retryAfterSeconds: preCheck.retryAfterSeconds,
-        circuitShortCircuit: true,
-      });
+    const dedupeKey = validated.canonicalUrl;
+    const existing = this.inFlightPages.get(dedupeKey);
+    if (existing) {
+      return existing;
     }
 
-    return this.pageRateLimiter.schedule(async () => {
+    // Fast-fail in 0ms when circuit is strictly OPEN (no artificial rate-limiter wait)
+    this.assertPageCircuitNotOpen();
+
+    const promise = this.pageRateLimiter
+      .schedule<ProviderRawPage>(
+        async () => {
       const check = this.circuitBreaker.tryAcquire('bwiki_page');
       if (!check.allowed) {
         throw new ProviderError({
@@ -353,7 +384,15 @@ export class BwikiProvider implements LoreProvider {
           this.circuitBreaker.releaseProbe('bwiki_page');
         }
       }
-    });
+        },
+        { preFlightCheck: () => this.assertPageCircuitNotOpen() },
+      )
+      .finally(() => {
+        this.inFlightPages.delete(dedupeKey);
+      });
+
+    this.inFlightPages.set(dedupeKey, promise);
+    return promise;
   }
 
   /**
@@ -369,185 +408,201 @@ export class BwikiProvider implements LoreProvider {
       return [];
     }
 
-    // Fast-fail in 0ms when API circuit is strictly OPEN (no artificial token-bucket wait)
-    const preCheck = this.circuitBreaker.getSnapshot('bwiki_api');
-    if (preCheck.state === 'OPEN') {
-      throw new ProviderError({
-        code: 'RATE_LIMITED_COOLDOWN',
-        source: 'bwiki',
-        message: `BWIKI API cooldown active (${preCheck.lastReason ?? 'rate limit'}); retry after ${preCheck.retryAfterSeconds}s.`,
-        retryable: true,
-        retryAfterSeconds: preCheck.retryAfterSeconds,
-        circuitShortCircuit: true,
-      });
+    const dedupeKey = `${cleanQuery.toLowerCase()}::${limit}`;
+    const existing = this.inFlightSearches.get(dedupeKey);
+    if (existing) {
+      return existing;
     }
 
-    return this.apiRateLimiter.schedule(async () => {
-      const check = this.circuitBreaker.tryAcquire('bwiki_api');
-      if (!check.allowed) {
-        throw new ProviderError({
-          code: 'RATE_LIMITED_COOLDOWN',
-          source: 'bwiki',
-          message: `BWIKI API cooldown active (${check.lastReason ?? 'rate limit'}); retry after ${check.retryAfterSeconds}s.`,
-          retryable: true,
-          retryAfterSeconds: check.retryAfterSeconds,
-          circuitShortCircuit: true,
-        });
-      }
+    // Fast-fail in 0ms when API circuit is strictly OPEN (no artificial token-bucket wait)
+    this.assertApiCircuitNotOpen();
 
-      let response;
-      try {
-        response = await this.httpClient.getMediaWikiApi(
-          BWIKI_API_ENDPOINT,
-          {
-            action: 'query',
-            list: 'search',
-            srnamespace: 0,
-            srlimit: Math.min(20, Math.max(10, limit * 2)),
-            srsearch: cleanQuery,
-          },
-          { timeoutMs: this.apiTimeoutMs },
-        );
-      } catch (err) {
-        if (err instanceof HttpTimeoutError) {
-          this.circuitBreaker.recordFailure('bwiki_api', 'timeout');
-          const snap = this.circuitBreaker.getSnapshot('bwiki_api');
-          throw new ProviderError({
-            code: 'SOURCE_TIMEOUT',
-            source: 'bwiki',
-            message: `BWIKI API timed out after ${this.apiTimeoutMs}ms.`,
-            retryable: true,
-            retryAfterSeconds: snap.retryAfterSeconds,
-          });
-        }
-        this.circuitBreaker.recordFailure('bwiki_api', 'network_error');
-        const snap = this.circuitBreaker.getSnapshot('bwiki_api');
-        throw new ProviderError({
-          code: 'SOURCE_TIMEOUT',
-          source: 'bwiki',
-          message: `BWIKI API network error: ${err instanceof Error ? err.message : String(err)}`,
-          retryable: true,
-          retryAfterSeconds: snap.retryAfterSeconds,
-        });
-      }
+    const promise = this.apiRateLimiter
+      .schedule(
+        async () => {
+          const check = this.circuitBreaker.tryAcquire('bwiki_api');
+          if (!check.allowed) {
+            throw new ProviderError({
+              code: 'RATE_LIMITED_COOLDOWN',
+              source: 'bwiki',
+              message: `BWIKI API cooldown active (${check.lastReason ?? 'rate limit'}); retry after ${check.retryAfterSeconds}s.`,
+              retryable: true,
+              retryAfterSeconds: check.retryAfterSeconds,
+              circuitShortCircuit: true,
+            });
+          }
 
-      if (response.status === 567 || response.status === 403) {
-        this.circuitBreaker.recordFailure(
-          'bwiki_api',
-          `http_${response.status}`,
-        );
-        const snap = this.circuitBreaker.getSnapshot('bwiki_api');
-        throw new ProviderError({
-          code: 'WAF_BLOCKED',
-          source: 'bwiki',
-          message: `BWIKI API returned HTTP ${response.status}; entering ${snap.retryAfterSeconds}s cooldown without retrying.`,
-          retryable: true,
-          status: response.status,
-          retryAfterSeconds: snap.retryAfterSeconds,
-        });
-      }
+          let settled = false;
+          const markSuccess = () => {
+            settled = true;
+            this.circuitBreaker.recordSuccess('bwiki_api');
+          };
+          const markFailure = (reason: string) => {
+            settled = true;
+            this.circuitBreaker.recordFailure('bwiki_api', reason);
+          };
 
-      if (response.status === 429) {
-        this.circuitBreaker.recordFailure('bwiki_api', 'http_429');
-        const snap = this.circuitBreaker.getSnapshot('bwiki_api');
-        throw new ProviderError({
-          code: 'RATE_LIMITED_COOLDOWN',
-          source: 'bwiki',
-          message: `BWIKI API returned HTTP 429; entering ${snap.retryAfterSeconds}s cooldown without retrying.`,
-          retryable: true,
-          status: 429,
-          retryAfterSeconds: snap.retryAfterSeconds,
-        });
-      }
+          try {
+            let response;
+            try {
+              response = await this.httpClient.getMediaWikiApi(
+                BWIKI_API_ENDPOINT,
+                {
+                  action: 'query',
+                  list: 'search',
+                  srnamespace: 0,
+                  srlimit: Math.min(20, Math.max(10, limit * 2)),
+                  srsearch: cleanQuery,
+                },
+                { timeoutMs: this.apiTimeoutMs },
+              );
+            } catch (err) {
+              if (err instanceof HttpTimeoutError) {
+                markFailure('timeout');
+                const snap = this.circuitBreaker.getSnapshot('bwiki_api');
+                throw new ProviderError({
+                  code: 'SOURCE_TIMEOUT',
+                  source: 'bwiki',
+                  message: `BWIKI API timed out after ${this.apiTimeoutMs}ms.`,
+                  retryable: true,
+                  retryAfterSeconds: snap.retryAfterSeconds,
+                });
+              }
+              markFailure('network_error');
+              const snap = this.circuitBreaker.getSnapshot('bwiki_api');
+              throw new ProviderError({
+                code: 'SOURCE_TIMEOUT',
+                source: 'bwiki',
+                message: `BWIKI API network error: ${err instanceof Error ? err.message : String(err)}`,
+                retryable: true,
+                retryAfterSeconds: snap.retryAfterSeconds,
+              });
+            }
 
-      if (response.status < 200 || response.status >= 300) {
-        this.circuitBreaker.recordFailure(
-          'bwiki_api',
-          `http_${response.status}`,
-        );
-        const snap = this.circuitBreaker.getSnapshot('bwiki_api');
-        throw new ProviderError({
-          code: 'SOURCE_TIMEOUT',
-          source: 'bwiki',
-          message: `BWIKI API returned HTTP ${response.status}.`,
-          retryable: true,
-          status: response.status,
-          retryAfterSeconds: snap.retryAfterSeconds,
-        });
-      }
+            if (response.status === 567 || response.status === 403) {
+              markFailure(`http_${response.status}`);
+              const snap = this.circuitBreaker.getSnapshot('bwiki_api');
+              throw new ProviderError({
+                code: 'WAF_BLOCKED',
+                source: 'bwiki',
+                message: `BWIKI API returned HTTP ${response.status}; entering ${snap.retryAfterSeconds}s cooldown without retrying.`,
+                retryable: true,
+                status: response.status,
+                retryAfterSeconds: snap.retryAfterSeconds,
+              });
+            }
 
-      let payload: BwikiSearchResponse;
-      try {
-        payload = JSON.parse(response.body) as BwikiSearchResponse;
-      } catch {
-        this.circuitBreaker.recordFailure('bwiki_api', 'invalid_json');
-        throw new ProviderError({
-          code: 'PARSE_ERROR',
-          source: 'bwiki',
-          message: 'BWIKI API returned malformed JSON.',
-          retryable: false,
-        });
-      }
+            if (response.status === 429) {
+              markFailure('http_429');
+              const snap = this.circuitBreaker.getSnapshot('bwiki_api');
+              throw new ProviderError({
+                code: 'RATE_LIMITED_COOLDOWN',
+                source: 'bwiki',
+                message: `BWIKI API returned HTTP 429; entering ${snap.retryAfterSeconds}s cooldown without retrying.`,
+                retryable: true,
+                status: 429,
+                retryAfterSeconds: snap.retryAfterSeconds,
+              });
+            }
 
-      if (payload.error) {
-        const mwCode = payload.error.code ?? '';
-        if (mwCode === 'maxlag' || mwCode === 'ratelimited') {
-          this.circuitBreaker.recordFailure('bwiki_api', mwCode);
-          const snap = this.circuitBreaker.getSnapshot('bwiki_api');
-          throw new ProviderError({
-            code: 'RATE_LIMITED_COOLDOWN',
-            source: 'bwiki',
-            message: payload.error.info ?? `BWIKI API reported ${mwCode}.`,
-            retryable: true,
-            retryAfterSeconds: snap.retryAfterSeconds,
-          });
-        }
-        this.circuitBreaker.recordSuccess('bwiki_api');
-        throw new ProviderError({
-          code: 'PARSE_ERROR',
-          source: 'bwiki',
-          message: payload.error.info ?? `BWIKI API error: ${mwCode}`,
-          retryable: false,
-        });
-      }
+            if (response.status < 200 || response.status >= 300) {
+              markFailure(`http_${response.status}`);
+              const snap = this.circuitBreaker.getSnapshot('bwiki_api');
+              throw new ProviderError({
+                code: 'SOURCE_TIMEOUT',
+                source: 'bwiki',
+                message: `BWIKI API returned HTTP ${response.status}.`,
+                retryable: true,
+                status: response.status,
+                retryAfterSeconds: snap.retryAfterSeconds,
+              });
+            }
 
-      this.circuitBreaker.recordSuccess('bwiki_api');
+            let payload: BwikiSearchResponse;
+            try {
+              payload = JSON.parse(response.body) as BwikiSearchResponse;
+            } catch {
+              markFailure('invalid_json');
+              throw new ProviderError({
+                code: 'PARSE_ERROR',
+                source: 'bwiki',
+                message: 'BWIKI API returned malformed JSON.',
+                retryable: false,
+              });
+            }
 
-      const rawItems = payload.query?.search ?? [];
-      const results: ProviderSearchCandidate[] = [];
+            if (payload.error) {
+              const mwCode = payload.error.code ?? '';
+              if (mwCode === 'maxlag' || mwCode === 'ratelimited') {
+                markFailure(mwCode);
+                const snap = this.circuitBreaker.getSnapshot('bwiki_api');
+                throw new ProviderError({
+                  code: 'RATE_LIMITED_COOLDOWN',
+                  source: 'bwiki',
+                  message: payload.error.info ?? `BWIKI API reported ${mwCode}.`,
+                  retryable: true,
+                  retryAfterSeconds: snap.retryAfterSeconds,
+                });
+              }
+              markSuccess();
+              throw new ProviderError({
+                code: 'PARSE_ERROR',
+                source: 'bwiki',
+                message: payload.error.info ?? `BWIKI API error: ${mwCode}`,
+                retryable: false,
+              });
+            }
 
-      for (const item of rawItems) {
-        if (!item.title) {
-          continue;
-        }
-        let validated;
-        try {
-          validated = validateBwikiPageUrl(item.title);
-        } catch {
-          // Skip non-main-namespace or disallowed paths
-          continue;
-        }
+            markSuccess();
 
-        results.push({
-          title: validated.title,
-          url: validated.canonicalUrl,
-          snippet: cleanBwikiSearchSnippet(item.snippet ?? ''),
-          source_site: 'bwiki',
-          language: 'zh',
-          revision_id: null,
-          revision_timestamp:
-            item.timestamp && item.timestamp.trim().length > 0
-              ? item.timestamp.trim()
-              : null,
-        });
+            const rawItems = payload.query?.search ?? [];
+            const results: ProviderSearchCandidate[] = [];
 
-        if (results.length >= limit) {
-          break;
-        }
-      }
+            for (const item of rawItems) {
+              if (!item.title) {
+                continue;
+              }
+              let validatedItem;
+              try {
+                validatedItem = validateBwikiPageUrl(item.title);
+              } catch {
+                // Skip non-main-namespace or disallowed paths
+                continue;
+              }
 
-      return results;
-    });
+              results.push({
+                title: validatedItem.title,
+                url: validatedItem.canonicalUrl,
+                snippet: cleanBwikiSearchSnippet(item.snippet ?? ''),
+                source_site: 'bwiki',
+                language: 'zh',
+                revision_id: null,
+                revision_timestamp:
+                  item.timestamp && item.timestamp.trim().length > 0
+                    ? item.timestamp.trim()
+                    : null,
+              });
+
+              if (results.length >= limit) {
+                break;
+              }
+            }
+
+            return results;
+          } finally {
+            if (!settled) {
+              this.circuitBreaker.releaseProbe('bwiki_api');
+            }
+          }
+        },
+        { preFlightCheck: () => this.assertApiCircuitNotOpen() },
+      )
+      .finally(() => {
+        this.inFlightSearches.delete(dedupeKey);
+      });
+
+    this.inFlightSearches.set(dedupeKey, promise);
+    return promise;
   }
 
   /**

@@ -1,0 +1,196 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://imaginary-codex.dev/schemas/v1/find-lore-relations.output.schema.json",
+  "title": "find_lore_relations Output Schema",
+  "description": "Structured v1 response envelope for the find_lore_relations MCP tool.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "tool",
+    "degraded",
+    "sources_queried",
+    "sources_skipped",
+    "warnings",
+    "error",
+    "data"
+  ],
+  "properties": {
+    "schema_version": {
+      "$ref": "common.schema.json#/$defs/schemaVersion"
+    },
+    "tool": {
+      "type": "string",
+      "const": "find_lore_relations"
+    },
+    "degraded": {
+      "type": "boolean"
+    },
+    "sources_queried": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/sourceSite"
+      },
+      "uniqueItems": true
+    },
+    "sources_skipped": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/skippedSource"
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/warningItem"
+      }
+    },
+    "error": {
+      "oneOf": [
+        { "$ref": "common.schema.json#/$defs/errorObject" },
+        { "type": "null" }
+      ]
+    },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Total server-side execution duration of this tool call in milliseconds."
+    },
+    "data": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "entity",
+            "co_entity",
+            "bilingual_anchor",
+            "strategy_used",
+            "relations",
+            "co_occurrence_summary",
+            "noise_filtered_count",
+            "cache_info"
+          ],
+          "properties": {
+            "entity": {
+              "type": "string",
+              "minLength": 1
+            },
+            "co_entity": {
+              "type": ["string", "null"]
+            },
+            "bilingual_anchor": {
+              "oneOf": [
+                { "type": "null" },
+                { "$ref": "common.schema.json#/$defs/bilingualAnchor" }
+              ]
+            },
+            "strategy_used": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "fandom_other_languages_anchor",
+                  "alias_registry_anchor",
+                  "fandom_backlinks_intersection",
+                  "bwiki_low_degree_backlinks",
+                  "bwiki_search_primary_high_degree",
+                  "bwiki_search_fallback_no_exact_page",
+                  "co_occurrence_cross_check"
+                ]
+              }
+            },
+            "relations": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "entry_id",
+                  "title",
+                  "source_site",
+                  "language",
+                  "url",
+                  "license",
+                  "attribution",
+                  "entry_type",
+                  "relation_signal",
+                  "confidence",
+                  "snippet",
+                  "cross_lang_titles",
+                  "co_entity_matched"
+                ],
+                "properties": {
+                  "entry_id": { "type": "string", "minLength": 1 },
+                  "title": { "type": "string", "minLength": 1 },
+                  "source_site": { "$ref": "common.schema.json#/$defs/sourceSite" },
+                  "language": { "$ref": "common.schema.json#/$defs/language" },
+                  "url": { "type": "string", "format": "uri" },
+                  "license": { "$ref": "common.schema.json#/$defs/licenseId" },
+                  "attribution": { "type": "string", "minLength": 1 },
+                  "entry_type": { "$ref": "common.schema.json#/$defs/entryType" },
+                  "relation_signal": {
+                    "type": "string",
+                    "enum": [
+                      "backlink_and_mention",
+                      "backlink_only",
+                      "mention_only",
+                      "co_occurrence"
+                    ]
+                  },
+                  "confidence": {
+                    "type": "string",
+                    "enum": ["high", "medium", "low"]
+                  },
+                  "snippet": { "type": "string" },
+                  "cross_lang_titles": {
+                    "oneOf": [
+                      { "type": "null" },
+                      { "$ref": "common.schema.json#/$defs/crossLangTitles" }
+                    ]
+                  },
+                  "co_entity_matched": { "type": "boolean" }
+                }
+              }
+            },
+            "co_occurrence_summary": {
+              "oneOf": [
+                { "type": "null" },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "co_entity",
+                    "checked_sources",
+                    "matched_count",
+                    "high_confidence_titles"
+                  ],
+                  "properties": {
+                    "co_entity": { "type": "string", "minLength": 1 },
+                    "checked_sources": {
+                      "type": "array",
+                      "items": { "$ref": "common.schema.json#/$defs/sourceSite" }
+                    },
+                    "matched_count": { "type": "integer", "minimum": 0 },
+                    "high_confidence_titles": {
+                      "type": "array",
+                      "items": { "type": "string" }
+                    }
+                  }
+                }
+              ]
+            },
+            "noise_filtered_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cache_info": {
+              "$ref": "common.schema.json#/$defs/cacheInfo"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

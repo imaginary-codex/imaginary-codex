@@ -59,7 +59,11 @@
         "PROVENANCE_CONSERVATIVELY_DOWNGRADED",
         "LOW_CONFIDENCE_CROSS_LANG",
         "DISAMBIGUATION_DETECTED",
-        "BWIKI_API_COOLDOWN_ACTIVE"
+        "BWIKI_API_COOLDOWN_ACTIVE",
+        "CACHE_MEMORY_FALLBACK_ACTIVE",
+        "NO_SEARCH_MATCH",
+        "NO_KEYWORD_MATCH",
+        "SHORT_ENTRY_BODY_IN_SUBSECTION"
       ],
       "description": "Standardized non-fatal warning code."
     },
@@ -158,6 +162,50 @@
         }
       }
     },
+    "entryType": {
+      "type": "string",
+      "enum": [
+        "book",
+        "weapon",
+        "artifact",
+        "quest",
+        "character",
+        "location",
+        "item",
+        "other"
+      ],
+      "description": "Coarse lore carrier classification for filtering and primary-source ranking."
+    },
+    "bilingualAnchor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["zh", "en", "source"],
+      "properties": {
+        "zh": {
+          "type": ["string", "null"]
+        },
+        "en": {
+          "type": ["string", "null"]
+        },
+        "source": {
+          "type": "string",
+          "enum": ["fandom_other_languages", "alias_registry", "none"],
+          "description": "Deterministic origin of the locked official ZH<->EN mapping."
+        },
+        "bwiki_url": {
+          "type": ["string", "null"],
+          "format": "uri"
+        },
+        "fandom_url": {
+          "type": ["string", "null"],
+          "format": "uri"
+        },
+        "section_hint": {
+          "type": ["string", "null"],
+          "description": "Optional target section heading when the entity resides inside a parent collection/region page."
+        }
+      }
+    },
     "wikiLinkTarget": {
       "type": "object",
       "additionalProperties": false,
@@ -173,6 +221,10 @@
         },
         "target_section": {
           "type": ["string", "null"]
+        },
+        "section_id": {
+          "type": ["string", "null"],
+          "description": "Resolved section_id if the target entry is already cached locally."
         },
         "source_site": {
           "$ref": "#/$defs/sourceSite"
@@ -223,6 +275,19 @@
         "summary": {
           "type": "string",
           "minLength": 1
+        },
+        "category": {
+          "type": "string",
+          "enum": ["release", "text_revision", "lore_update", "other"]
+        },
+        "numeric_version": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "minItems": 2,
+          "maxItems": 3
         }
       }
     },

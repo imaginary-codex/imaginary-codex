@@ -95,9 +95,15 @@ export class TokenBucketRateLimiter {
 
   /**
    * Executes `fn` sequentially (maxConcurrency = 1) once a token and spacing slot are granted.
+   * Optional `preFlightCheck` runs at queue head BEFORE waiting or consuming a token, allowing
+   * queued callers to fail fast in 0ms if a circuit breaker opened while queued.
    */
-  public schedule<T>(fn: () => Promise<T>): Promise<T> {
+  public schedule<T>(
+    fn: () => Promise<T>,
+    options?: { preFlightCheck?: () => void },
+  ): Promise<T> {
     const run = async (): Promise<T> => {
+      options?.preFlightCheck?.();
       await this.waitForSlot();
       return fn();
     };

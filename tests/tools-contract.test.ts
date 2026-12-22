@@ -543,4 +543,84 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
     expect(res.data?.token_budget.estimated_returned).toBeLessThanOrEqual(500);
     expect(res.data?.token_budget.truncated).toBe(true);
   });
+
+  it('v0.2 Phase 1A: reports duration_ms, deduplicates concurrent page fetches, emits one-time memory fallback warning, and backfills BWIKI cross_lang_titles via AliasRegistry (U5-3A)', async () => {
+    const parentDir = await makeTempDir();
+    const blockingFilePath = path.join(parentDir, 'unwritable-cache-path');
+    await fsp.writeFile(blockingFilePath, 'blocked', 'utf8');
+
+    const clock = new VirtualClock(1_700_000_000_000);
+    const bwikiHtml = readFixture('fx-mix-01-bwiki-mixed-pre.html');
+    let bwikiFetchCount = 0;
+
+    const transport = new RecordingMockTransport(async (req) => {
+      if (req.url.includes('wiki.biligame.com/ys/')) {
+        bwikiFetchCount += 1;
+        clock.advance(120);
+        return {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+          body: bwikiHtml,
+        };
+      }
+      return { status: 404, headers: {}, body: 'not found' };
+    });
+
+    const service = new LoreService({
+      config: loadRuntimeConfig({
+        IMAGINARY_CODEX_CACHE_DIR: blockingFilePath,
+        IMAGINARY_CODEX_SOURCES: 'zh',
+      }),
+      transport,
+      clock,
+      aliasRegistry: AliasRegistry.fromEntries([
+        {
+          canonical_zh: '银松观察者',
+          canonical_en: 'Synthetic Archon of Wisdom',
+        },
+      ]),
+    });
+
+    // 1. Concurrent get_entry_outline + read_entry_sections on same uncached page -> strictly 1 upstream fetch
+    const [outlineRes, readRes] = await Promise.all([
+      service.getEntryOutline({ title: '银松观察者', source: 'bwiki' }),
+      service.readEntrySections({
+        title: '银松观察者',
+        source: 'bwiki',
+        section_ids: ['s1'],
+      }),
+    ]);
+
+    expect(bwikiFetchCount).toBe(1);
+    expect(outlineRes.error).toBeNull();
+    expect(readRes.error).toBeNull();
+    expect(validators.outline(outlineRes)).toBe(true);
+    expect(validators.read(readRes)).toBe(true);
+
+    // 2. duration_ms reported as non-negative integer
+    expect(typeof outlineRes.duration_ms).toBe('number');
+    expect(outlineRes.duration_ms).toBeGreaterThanOrEqual(0);
+    expect(typeof readRes.duration_ms).toBe('number');
+
+    // 3. U5-3 Option A: BWIKI single-page read backfills known cross_lang_titles at zero network cost
+    expect(outlineRes.data?.cross_lang_titles?.en).toBe('Synthetic Archon of Wisdom');
+    expect(readRes.data?.cross_lang_titles?.en).toBe('Synthetic Archon of Wisdom');
+
+    // 4. One-time CACHE_MEMORY_FALLBACK_ACTIVE warning emitted across the two calls, then suppressed
+    const fallbackWarningsFirstBatch = [
+      ...outlineRes.warnings,
+      ...readRes.warnings,
+    ].filter((w) => w.code === 'CACHE_MEMORY_FALLBACK_ACTIVE');
+    expect(fallbackWarningsFirstBatch).toHaveLength(1);
+
+    const followUp = await service.getEntryOutline({
+      title: '银松观察者',
+      source: 'bwiki',
+    });
+    expect(followUp.data?.cache_info.hit).toBe(true);
+    expect(
+      followUp.warnings.some((w) => w.code === 'CACHE_MEMORY_FALLBACK_ACTIVE'),
+    ).toBe(false);
+    expect(validators.outline(followUp)).toBe(true);
+  });
 });

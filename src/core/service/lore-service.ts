@@ -6,6 +6,7 @@ import {
   BwikiProvider,
 } from '../../providers/bwiki-provider.js';
 import {
+  buildFandomPageUrl,
   FandomProvider,
 } from '../../providers/fandom-provider.js';
 import {
@@ -21,6 +22,7 @@ import {
 import {
   createEnvelope,
   type CacheInfo,
+  type CrossLangTitles,
   type ErrorObject,
   type GetEntryOutlineData,
   type GetEntryOutlineInput,
@@ -28,11 +30,13 @@ import {
   type ReadEntrySectionsData,
   type ReadEntrySectionsInput,
   type ReadEntrySectionsOutput,
+  type ResponseEnvelope,
   type SearchLoreData,
   type SearchLoreInput,
   type SearchLoreOutput,
   type SkippedSource,
   type SourceSite,
+  type ToolName,
   type WarningItem,
 } from '../contracts/v1.js';
 import { SessionCircuitBreaker } from '../http/circuit-breaker.js';
@@ -60,6 +64,7 @@ export interface DoctorReport {
   timestamp: string;
   nodeVersion: string;
   configuredSources: RuntimeConfig['sources'];
+  fandomTimeoutMs: number;
   recommendedSources: 'both' | 'zh' | 'en';
   recommendationReason: string;
   proxyDetected: {
@@ -106,9 +111,19 @@ export class LoreService {
   public readonly cache: FileJsonCache;
   public readonly bwikiProvider: LoreProvider;
   public readonly fandomProvider: LoreProvider;
+  private readonly aliasRegistry: AliasRegistry;
   private readonly searchEngine: LoreSearchEngine;
   private readonly clock: Clock;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly inFlightPages = new Map<
+    string,
+    Promise<{ page: ParsedPage; cacheInfo: CacheInfo }>
+  >();
+  private readonly inFlightSearches = new Map<
+    string,
+    Promise<SearchLoreOutput>
+  >();
+  private memoryFallbackWarned = false;
 
   constructor(options: LoreServiceOptions = {}) {
     this.env = options.env ?? process.env;
@@ -157,11 +172,13 @@ export class LoreService {
         clock: this.clock,
       });
 
+    this.aliasRegistry = options.aliasRegistry ?? AliasRegistry.loadDefault();
+
     this.searchEngine = new LoreSearchEngine({
       bwikiProvider: this.bwikiProvider,
       fandomProvider: this.fandomProvider,
       circuitBreaker: this.circuitBreaker,
-      aliasRegistry: options.aliasRegistry ?? AliasRegistry.loadDefault(),
+      aliasRegistry: this.aliasRegistry,
       configuredSources: this.config.sources,
       searchTtlSeconds: this.config.searchTtlSeconds,
       clock: this.clock,
@@ -170,6 +187,68 @@ export class LoreService {
         return res.page;
       },
     });
+  }
+
+  private finalizeEnvelope<TData, TTool extends ToolName>(
+    envelope: ResponseEnvelope<TData, TTool>,
+    startedAt: number,
+  ): ResponseEnvelope<TData, TTool> {
+    const durationMs = Math.max(0, Math.round(this.clock.now() - startedAt));
+    const warnings = [...envelope.warnings];
+
+    if (
+      this.cache.isMemoryFallbackActive() &&
+      !this.memoryFallbackWarned &&
+      !warnings.some((w) => w.code === 'CACHE_MEMORY_FALLBACK_ACTIVE')
+    ) {
+      this.memoryFallbackWarned = true;
+      warnings.push({
+        code: 'CACHE_MEMORY_FALLBACK_ACTIVE',
+        message:
+          this.cache.getFallbackReason() ??
+          'Local disk cache is not writable; using in-memory session cache. Set IMAGINARY_CODEX_CACHE_DIR to enable persistent disk caching.',
+      });
+    }
+
+    return {
+      ...envelope,
+      warnings,
+      duration_ms: durationMs,
+    };
+  }
+
+  /**
+   * Zero-network-cost cross-language backfill for BWIKI single-page reads (U5-3 Option A):
+   * fills `cross_lang_titles` from `AliasRegistry` when the canonical title matches a known mapping.
+   */
+  private enrichBwikiCrossLang(page: ParsedPage, requestedTitle: string): ParsedPage {
+    if (page.source_site !== 'bwiki' || page.cross_lang_titles !== null) {
+      return page;
+    }
+    const matched =
+      this.aliasRegistry.lookup(page.canonical_title) ??
+      this.aliasRegistry.lookup(requestedTitle);
+    if (!matched?.canonical_en) {
+      return page;
+    }
+    const zhNorm = normalizeLookupKey(page.canonical_title);
+    const aliasZhNorm = matched.canonical_zh
+      ? normalizeLookupKey(matched.canonical_zh)
+      : null;
+    if (aliasZhNorm && aliasZhNorm !== zhNorm) {
+      return page;
+    }
+    const crossLang: CrossLangTitles = {
+      zh: page.canonical_title,
+      en: matched.canonical_en,
+      bwiki_url: page.url,
+      fandom_url: buildFandomPageUrl(matched.canonical_en),
+      confidence: 'high',
+    };
+    return {
+      ...page,
+      cross_lang_titles: crossLang,
+    };
   }
 
   private isSourceConfigured(source: SourceSite): boolean {
@@ -195,7 +274,7 @@ export class LoreService {
     const cached = await this.cache.get<ParsedPage>('pages', primaryKey);
     if (cached) {
       return {
-        page: cached.value,
+        page: this.enrichBwikiCrossLang(cached.value, cleanTitle),
         cacheInfo: {
           hit: true,
           fetched_at: cached.fetchedAt,
@@ -205,38 +284,54 @@ export class LoreService {
       };
     }
 
-    const provider =
-      source === 'bwiki' ? this.bwikiProvider : this.fandomProvider;
-    const raw = await provider.fetchPage(cleanTitle);
-    const parsed = parseWikiPage(raw);
+    // Deduplicate concurrent identical upstream page fetches (IMP-05)
+    const inFlight = this.inFlightPages.get(primaryKey);
+    if (inFlight) {
+      return inFlight;
+    }
 
-    await this.cache.set(
-      'pages',
-      primaryKey,
-      parsed,
-      this.config.pageTtlSeconds,
-    );
+    const fetchPromise = (async () => {
+      const provider =
+        source === 'bwiki' ? this.bwikiProvider : this.fandomProvider;
+      const raw = await provider.fetchPage(cleanTitle);
+      const parsed = this.enrichBwikiCrossLang(parseWikiPage(raw), cleanTitle);
 
-    // Also cache under canonical title if redirected/normalized
-    const canonicalKey = this.buildPageCacheKey(source, parsed.canonical_title);
-    if (canonicalKey !== primaryKey) {
       await this.cache.set(
         'pages',
-        canonicalKey,
+        primaryKey,
         parsed,
         this.config.pageTtlSeconds,
       );
-    }
 
-    return {
-      page: parsed,
-      cacheInfo: {
-        hit: false,
-        fetched_at: parsed.fetched_at,
-        ttl_seconds: this.config.pageTtlSeconds,
-        staleness_note: source === 'bwiki' ? BWIKI_STALENESS_NOTE : null,
-      },
-    };
+      // Also cache under canonical title if redirected/normalized
+      const canonicalKey = this.buildPageCacheKey(
+        source,
+        parsed.canonical_title,
+      );
+      if (canonicalKey !== primaryKey) {
+        await this.cache.set(
+          'pages',
+          canonicalKey,
+          parsed,
+          this.config.pageTtlSeconds,
+        );
+      }
+
+      return {
+        page: parsed,
+        cacheInfo: {
+          hit: false,
+          fetched_at: parsed.fetched_at,
+          ttl_seconds: this.config.pageTtlSeconds,
+          staleness_note: source === 'bwiki' ? BWIKI_STALENESS_NOTE : null,
+        },
+      };
+    })().finally(() => {
+      this.inFlightPages.delete(primaryKey);
+    });
+
+    this.inFlightPages.set(primaryKey, fetchPromise);
+    return fetchPromise;
   }
 
   private mapProviderErrorToEnvelope<
@@ -323,18 +418,22 @@ export class LoreService {
   }
 
   public async searchLore(input: SearchLoreInput): Promise<SearchLoreOutput> {
+    const startedAt = this.clock.now();
     const validated = validateSearchLoreInput(input);
     if (!validated.ok) {
-      return createEnvelope<SearchLoreData, 'search_lore'>({
-        tool: 'search_lore',
-        data: null,
-        error: {
-          code: 'INVALID_INPUT',
-          source: null,
-          message: validated.message,
-          retryable: false,
-        },
-      });
+      return this.finalizeEnvelope(
+        createEnvelope<SearchLoreData, 'search_lore'>({
+          tool: 'search_lore',
+          data: null,
+          error: {
+            code: 'INVALID_INPUT',
+            source: null,
+            message: validated.message,
+            retryable: false,
+          },
+        }),
+        startedAt,
+      );
     }
 
     const rawQuery = validated.value.query;
@@ -367,61 +466,80 @@ export class LoreService {
           },
         },
       };
-      return cloned;
+      return this.finalizeEnvelope(cloned, startedAt);
     }
 
-    const result = await this.searchEngine.search({
-      query: rawQuery,
-      lang,
-      limit,
-      include_top_outline: includeTopOutline,
-    });
+    // Deduplicate concurrent identical search_lore tool calls (IMP-05)
+    let inFlight = this.inFlightSearches.get(searchCacheKey);
+    if (!inFlight) {
+      inFlight = (async () => {
+        const result = await this.searchEngine.search({
+          query: rawQuery,
+          lang,
+          limit,
+          include_top_outline: includeTopOutline,
+        });
 
-    // Only cache non-degraded successful search responses so outages aren't pinned
-    if (result.error === null && !result.degraded && result.data !== null) {
-      await this.cache.set(
-        'search',
-        searchCacheKey,
-        result,
-        this.config.searchTtlSeconds,
-      );
+        // Only cache non-degraded successful search responses so outages aren't pinned
+        if (result.error === null && !result.degraded && result.data !== null) {
+          await this.cache.set(
+            'search',
+            searchCacheKey,
+            result,
+            this.config.searchTtlSeconds,
+          );
+        }
+
+        return result;
+      })().finally(() => {
+        this.inFlightSearches.delete(searchCacheKey);
+      });
+      this.inFlightSearches.set(searchCacheKey, inFlight);
     }
 
-    return result;
+    const result = await inFlight;
+    return this.finalizeEnvelope(result, startedAt);
   }
 
   public async getEntryOutline(
     input: GetEntryOutlineInput,
   ): Promise<GetEntryOutlineOutput> {
+    const startedAt = this.clock.now();
     const validated = validateGetEntryOutlineInput(input);
     if (!validated.ok) {
-      return createEnvelope<GetEntryOutlineData, 'get_entry_outline'>({
-        tool: 'get_entry_outline',
-        data: null,
-        error: {
-          code: 'INVALID_INPUT',
-          source: null,
-          message: validated.message,
-          retryable: false,
-        },
-      });
+      return this.finalizeEnvelope(
+        createEnvelope<GetEntryOutlineData, 'get_entry_outline'>({
+          tool: 'get_entry_outline',
+          data: null,
+          error: {
+            code: 'INVALID_INPUT',
+            source: null,
+            message: validated.message,
+            retryable: false,
+          },
+        }),
+        startedAt,
+      );
     }
 
     const { title, source } = validated.value;
 
     if (!this.isSourceConfigured(source)) {
-      return createEnvelope<GetEntryOutlineData, 'get_entry_outline'>({
-        tool: 'get_entry_outline',
-        degraded: false,
-        sources_skipped: [{ source, reason: 'configured_disabled' }],
-        data: null,
-        error: {
-          code: 'INVALID_INPUT',
-          source,
-          message: `Source "${source}" is disabled by IMAGINARY_CODEX_SOURCES="${this.config.sources}".`,
-          retryable: false,
-        },
-      });
+      return this.finalizeEnvelope(
+        createEnvelope<GetEntryOutlineData, 'get_entry_outline'>({
+          tool: 'get_entry_outline',
+          degraded: false,
+          sources_skipped: [{ source, reason: 'configured_disabled' }],
+          data: null,
+          error: {
+            code: 'INVALID_INPUT',
+            source,
+            message: `Source "${source}" is disabled by IMAGINARY_CODEX_SOURCES="${this.config.sources}".`,
+            retryable: false,
+          },
+        }),
+        startedAt,
+      );
     }
 
     try {
@@ -441,55 +559,68 @@ export class LoreService {
         });
       }
 
-      return createEnvelope<GetEntryOutlineData, 'get_entry_outline'>({
-        tool: 'get_entry_outline',
-        degraded: false,
-        sources_queried: [source],
-        warnings,
-        error: null,
-        data: outline,
-      });
+      return this.finalizeEnvelope(
+        createEnvelope<GetEntryOutlineData, 'get_entry_outline'>({
+          tool: 'get_entry_outline',
+          degraded: false,
+          sources_queried: [source],
+          warnings,
+          error: null,
+          data: outline,
+        }),
+        startedAt,
+      );
     } catch (err) {
-      return this.mapProviderErrorToEnvelope<
-        GetEntryOutlineData,
-        'get_entry_outline'
-      >('get_entry_outline', source, err);
+      return this.finalizeEnvelope(
+        this.mapProviderErrorToEnvelope<
+          GetEntryOutlineData,
+          'get_entry_outline'
+        >('get_entry_outline', source, err),
+        startedAt,
+      );
     }
   }
 
   public async readEntrySections(
     input: ReadEntrySectionsInput,
   ): Promise<ReadEntrySectionsOutput> {
+    const startedAt = this.clock.now();
     const validated = validateReadEntrySectionsInput(input);
     if (!validated.ok) {
-      return createEnvelope<ReadEntrySectionsData, 'read_entry_sections'>({
-        tool: 'read_entry_sections',
-        data: null,
-        error: {
-          code: 'INVALID_INPUT',
-          source: null,
-          message: validated.message,
-          retryable: false,
-        },
-      });
+      return this.finalizeEnvelope(
+        createEnvelope<ReadEntrySectionsData, 'read_entry_sections'>({
+          tool: 'read_entry_sections',
+          data: null,
+          error: {
+            code: 'INVALID_INPUT',
+            source: null,
+            message: validated.message,
+            retryable: false,
+          },
+        }),
+        startedAt,
+      );
     }
 
     const cleanInput = validated.value;
     const { title, source } = cleanInput;
 
     if (!this.isSourceConfigured(source)) {
-      return createEnvelope<ReadEntrySectionsData, 'read_entry_sections'>({
-        tool: 'read_entry_sections',
-        degraded: false,
-        sources_skipped: [{ source, reason: 'configured_disabled' }],
-        data: null,
-        error: {
-          code: 'INVALID_INPUT',
-          source,
-          message: `Source "${source}" is disabled by IMAGINARY_CODEX_SOURCES="${this.config.sources}".`,
-          retryable: false,
-        },
-      });
+      return this.finalizeEnvelope(
+        createEnvelope<ReadEntrySectionsData, 'read_entry_sections'>({
+          tool: 'read_entry_sections',
+          degraded: false,
+          sources_skipped: [{ source, reason: 'configured_disabled' }],
+          data: null,
+          error: {
+            code: 'INVALID_INPUT',
+            source,
+            message: `Source "${source}" is disabled by IMAGINARY_CODEX_SOURCES="${this.config.sources}".`,
+            retryable: false,
+          },
+        }),
+        startedAt,
+      );
     }
 
     try {
@@ -509,33 +640,42 @@ export class LoreService {
         });
       }
 
-      return createEnvelope<ReadEntrySectionsData, 'read_entry_sections'>({
-        tool: 'read_entry_sections',
-        degraded: false,
-        sources_queried: [source],
-        warnings: mergedWarnings,
-        error: null,
-        data,
-      });
-    } catch (err) {
-      if (err instanceof SectionReaderInputError) {
-        return createEnvelope<ReadEntrySectionsData, 'read_entry_sections'>({
+      return this.finalizeEnvelope(
+        createEnvelope<ReadEntrySectionsData, 'read_entry_sections'>({
           tool: 'read_entry_sections',
           degraded: false,
           sources_queried: [source],
-          data: null,
-          error: {
-            code: 'INVALID_INPUT',
-            source,
-            message: err.message,
-            retryable: false,
-          },
-        });
+          warnings: mergedWarnings,
+          error: null,
+          data,
+        }),
+        startedAt,
+      );
+    } catch (err) {
+      if (err instanceof SectionReaderInputError) {
+        return this.finalizeEnvelope(
+          createEnvelope<ReadEntrySectionsData, 'read_entry_sections'>({
+            tool: 'read_entry_sections',
+            degraded: false,
+            sources_queried: [source],
+            data: null,
+            error: {
+              code: 'INVALID_INPUT',
+              source,
+              message: err.message,
+              retryable: false,
+            },
+          }),
+          startedAt,
+        );
       }
-      return this.mapProviderErrorToEnvelope<
-        ReadEntrySectionsData,
-        'read_entry_sections'
-      >('read_entry_sections', source, err);
+      return this.finalizeEnvelope(
+        this.mapProviderErrorToEnvelope<
+          ReadEntrySectionsData,
+          'read_entry_sections'
+        >('read_entry_sections', source, err),
+        startedAt,
+      );
     }
   }
 
@@ -568,6 +708,7 @@ export class LoreService {
       timestamp: new Date(this.clock.now()).toISOString(),
       nodeVersion: process.version,
       configuredSources: this.config.sources,
+      fandomTimeoutMs: this.config.fandomTimeoutMs,
       recommendedSources,
       recommendationReason,
       proxyDetected: {

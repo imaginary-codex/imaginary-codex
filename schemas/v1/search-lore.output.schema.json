@@ -51,6 +51,11 @@
         { "type": "null" }
       ]
     },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Total server-side execution duration of this tool call in milliseconds."
+    },
     "data": {
       "oneOf": [
         { "type": "null" },
@@ -79,7 +84,8 @@
                   "properties": {
                     "matched_from": { "type": "string" },
                     "canonical_zh": { "type": ["string", "null"] },
-                    "canonical_en": { "type": ["string", "null"] }
+                    "canonical_en": { "type": ["string", "null"] },
+                    "section_hint": { "type": ["string", "null"] }
                   }
                 }
               ]
@@ -213,6 +219,41 @@
                     "revision_timestamp": {
                       "type": ["string", "null"],
                       "format": "date-time"
+                    },
+                    "total_sections": { "type": "integer", "minimum": 0 },
+                    "sections_truncated": { "type": "boolean" }
+                  }
+                }
+              ]
+            },
+            "original_query": { "type": "string" },
+            "effective_query": { "type": "string" },
+            "dropped_terms": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "search_scope": {
+              "type": "string",
+              "enum": ["title_and_body", "direct_title_only", "alias_redirect"]
+            },
+            "bilingual_anchor": {
+              "oneOf": [
+                { "type": "null" },
+                { "$ref": "common.schema.json#/$defs/bilingualAnchor" }
+              ]
+            },
+            "zero_match_diagnostics": {
+              "oneOf": [
+                { "type": "null" },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["checked_scope", "suggestions"],
+                  "properties": {
+                    "checked_scope": { "type": "string", "minLength": 1 },
+                    "suggestions": {
+                      "type": "array",
+                      "items": { "type": "string" }
                     }
                   }
                 }

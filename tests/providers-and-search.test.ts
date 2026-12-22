@@ -8,9 +8,11 @@ import {
   AliasRegistry,
   BwikiProvider,
   CompliantHttpClient,
+  DEFAULT_FANDOM_TIMEOUT_MS,
   FandomProvider,
   HttpTimeoutError,
   isFandomNoiseTitle,
+  loadRuntimeConfig,
   LoreSearchEngine,
   ProviderError,
   SessionCircuitBreaker,
@@ -710,5 +712,155 @@ describe('Phase 2B: LoreSearchEngine 5-tier priority pipeline & cross-language a
     // Only 1 BWIKI API call (no wasted direct CDN HTML 404 probe and no wasted prefix_trim call)
     expect(requestedUrls).toHaveLength(1);
     expect(requestedUrls[0]).toContain('/ys/api.php');
+  });
+
+  it('v0.2 Phase 1A (IMP-05): deduplicates concurrent requests, isolates Fandom from BWIKI 567 with 0ms queued fail-fast, honors cooldown CDN fallback, and sets Fandom timeout to 6500ms', async () => {
+    // 1. Default Fandom timeout relaxed to 6,500 ms
+    expect(DEFAULT_FANDOM_TIMEOUT_MS).toBe(6_500);
+    expect(loadRuntimeConfig({}).fandomTimeoutMs).toBe(6_500);
+
+    // 2. Concurrent provider-level in-flight deduplication
+    const clockDedup = new VirtualClock(400_000);
+    const circuitDedup = new SessionCircuitBreaker({ clock: clockDedup });
+    let fandomSearchHits = 0;
+    let bwikiPageHits = 0;
+
+    const dedupHttp = new CompliantHttpClient({
+      transport: new MockTransport(async (req) => {
+        if (req.url.includes('genshin-impact.fandom.com')) {
+          fandomSearchHits += 1;
+          return jsonResponse({
+            query: { search: [{ title: 'Brass Chronicle', snippet: 'ok' }] },
+          });
+        }
+        bwikiPageHits += 1;
+        return htmlResponse(
+          '<html><body><div class="mw-parser-output"><p>青铜典籍正文</p></div></body></html>',
+        );
+      }),
+    });
+
+    const fandomDedup = new FandomProvider({
+      httpClient: dedupHttp,
+      circuitBreaker: circuitDedup,
+      clock: clockDedup,
+    });
+    const bwikiDedup = new BwikiProvider({
+      httpClient: dedupHttp,
+      circuitBreaker: circuitDedup,
+      clock: clockDedup,
+    });
+
+    await Promise.all([
+      fandomDedup.search('Brass Chronicle', 5),
+      fandomDedup.search('Brass Chronicle', 5),
+      fandomDedup.search('brass chronicle', 5),
+      bwikiDedup.fetchPage('青铜典籍'),
+      bwikiDedup.fetchPage('青铜典籍'),
+    ]);
+    expect(fandomSearchHits).toBe(1);
+    expect(bwikiPageHits).toBe(1);
+
+    // 3. BWIKI 567 under mixed concurrent load: queued BWIKI calls fail fast in 0ms (no 6s sleep),
+    // while concurrent Fandom calls remain 100% isolated and succeed
+    const clockIso = new VirtualClock(500_000);
+    const circuitIso = new SessionCircuitBreaker({ clock: clockIso });
+    let bwikiApiAttempts = 0;
+    let fandomIsoHits = 0;
+
+    const isoHttp = new CompliantHttpClient({
+      transport: new MockTransport((req) => {
+        if (req.url.includes('/ys/api.php')) {
+          bwikiApiAttempts += 1;
+          return htmlResponse('EdgeOne 567', 567);
+        }
+        fandomIsoHits += 1;
+        return jsonResponse({
+          query: { search: [{ title: 'Isolated Entry', snippet: 'healthy' }] },
+        });
+      }),
+    });
+
+    const bwikiIso = new BwikiProvider({
+      httpClient: isoHttp,
+      circuitBreaker: circuitIso,
+      clock: clockIso,
+    });
+    const fandomIso = new FandomProvider({
+      httpClient: isoHttp,
+      circuitBreaker: circuitIso,
+      clock: clockIso,
+    });
+
+    const beforeIso = clockIso.now();
+    const [b1, b2, b3, f1, f2] = await Promise.allSettled([
+      bwikiIso.search('并发一', 5),
+      bwikiIso.search('并发二', 5),
+      bwikiIso.search('并发三', 5),
+      fandomIso.search('Isolated Alpha', 5),
+      fandomIso.search('Isolated Beta', 5),
+    ]);
+
+    expect(bwikiApiAttempts).toBe(1);
+    expect(b1.status).toBe('rejected');
+    expect(b2.status).toBe('rejected');
+    expect(b3.status).toBe('rejected');
+    expect(f1.status).toBe('fulfilled');
+    expect(f2.status).toBe('fulfilled');
+    expect(fandomIsoHits).toBe(2);
+    // Elapsed clock must reflect only Fandom's single 500ms spacing (NOT 6s/12s BWIKI token-bucket sleep!)
+    expect(clockIso.now() - beforeIso).toBeLessThan(1_000);
+    expect(circuitIso.getSnapshot('bwiki_api').state).toBe('OPEN');
+    expect(circuitIso.getSnapshot('fandom').state).toBe('CLOSED');
+
+    // 4. BWIKI API cooldown direct CDN fallback (R5): multi-word zh query recovers via CDN token probe,
+    // and unmatched single-source zh query returns RATE_LIMITED_COOLDOWN (not ALL_SOURCES_UNAVAILABLE)
+    const clockCd = new VirtualClock(600_000);
+    const circuitCd = new SessionCircuitBreaker({ clock: clockCd });
+    circuitCd.recordFailure('bwiki_api', 'http_567');
+
+    const bwikiHtml = readFixture('fx-mix-01-bwiki-mixed-pre.html');
+    const cdHttp = new CompliantHttpClient({
+      transport: new MockTransport((req) => {
+        if (req.url.includes('/ys/api.php')) {
+          throw new Error('Should never hit /ys/api.php while bwiki_api is OPEN');
+        }
+        if (req.url.endsWith(`/ys/${encodeURIComponent('银松观察者')}`)) {
+          return htmlResponse(bwikiHtml, 200);
+        }
+        return htmlResponse('Not found', 404);
+      }),
+    });
+
+    const engineCd = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: cdHttp, circuitBreaker: circuitCd, clock: clockCd }),
+      fandomProvider: new FandomProvider({ httpClient: cdHttp, circuitBreaker: circuitCd, clock: clockCd }),
+      circuitBreaker: circuitCd,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'zh',
+      clock: clockCd,
+    });
+
+    const recovered = await engineCd.search({
+      query: '银松观察者 考据',
+      lang: 'zh',
+    });
+    expect(recovered.error).toBeNull();
+    expect(recovered.degraded).toBe(true);
+    expect(recovered.data?.results.length).toBeGreaterThan(0);
+    expect(recovered.data?.results[0]?.title).toBe('银松观察者');
+    expect(
+      recovered.warnings.some((w) => w.code === 'BWIKI_API_COOLDOWN_ACTIVE'),
+    ).toBe(true);
+    expect(validateSearchOutput(recovered)).toBe(true);
+
+    const missed = await engineCd.search({
+      query: '完全未知词条 检索测试',
+      lang: 'zh',
+    });
+    expect(missed.error?.code).toBe('RATE_LIMITED_COOLDOWN');
+    expect(missed.error?.source).toBe('bwiki');
+    expect(missed.degraded).toBe(true);
+    expect(validateSearchOutput(missed)).toBe(true);
   });
 });

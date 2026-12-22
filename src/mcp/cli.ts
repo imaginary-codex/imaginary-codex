@@ -29,6 +29,7 @@ function formatHelp(): string {
     '',
     'Environment Variables:',
     '  IMAGINARY_CODEX_SOURCES=both|zh|en        Select active wiki sources (default: both)',
+    '  IMAGINARY_CODEX_FANDOM_TIMEOUT_MS=<ms>    Fandom request timeout in ms (default: 6500)',
     '  IMAGINARY_CODEX_CACHE_DIR=<path>          Override local JSON cache directory',
     '  IMAGINARY_CODEX_CACHE_DISABLE=1           Disable local disk caching',
     '  HTTPS_PROXY / HTTP_PROXY / NO_PROXY       Standard proxy settings',
@@ -70,6 +71,7 @@ export async function runCli(
     io.stdout(`imaginary-codex doctor (v${DEFAULT_PACKAGE_VERSION})`);
     io.stdout(`  Node.js:            ${report.nodeVersion}`);
     io.stdout(`  Configured sources: ${report.configuredSources}`);
+    io.stdout(`  Fandom timeout:     ${report.fandomTimeoutMs} ms`);
     io.stdout(
       `  Proxy env:          HTTPS_PROXY=${report.proxyDetected.httpsProxy ? 'set' : 'unset'}, HTTP_PROXY=${report.proxyDetected.httpProxy ? 'set' : 'unset'}, NO_PROXY=${report.proxyDetected.noProxy ? 'set' : 'unset'}`,
     );
@@ -97,7 +99,7 @@ export async function runCli(
     if (subcommand === 'stats') {
       const stats = await service.getCacheStats();
       io.stdout(`imaginary-codex cache stats`);
-      io.stdout(`  Enabled:     ${stats.enabled ? 'yes' : 'no'}`);
+      io.stdout(`  Enabled:     ${stats.enabled ? 'yes' : 'no'} (mode: ${stats.mode}, schema: ${stats.schemaVersion})`);
       io.stdout(`  Directory:   ${stats.cacheDir}`);
       io.stdout(`  Entries:     ${stats.entryCount} (pages: ${stats.byNamespace.pages.count}, search: ${stats.byNamespace.search.count}, relations: ${stats.byNamespace.relations.count})`);
       io.stdout(

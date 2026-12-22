@@ -51,6 +51,11 @@
         { "type": "null" }
       ]
     },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Total server-side execution duration of this tool call in milliseconds."
+    },
     "data": {
       "oneOf": [
         { "type": "null" },
@@ -89,7 +94,8 @@
             "revision_id": { "type": ["integer", "null"] },
             "revision_timestamp": {
               "type": ["string", "null"],
-              "format": "date-time"
+              "format": "date-time",
+              "description": "ISO-8601 revision timestamp when provided by the source (may be null on Fandom single-page parse reads)."
             },
             "game_version": { "type": ["string", "null"] },
             "cross_lang_titles": {
@@ -139,6 +145,34 @@
               "type": "array",
               "items": { "$ref": "common.schema.json#/$defs/changeHistoryItem" }
             },
+            "response_bytes": { "type": "integer", "minimum": 0 },
+            "keyword_match_info": {
+              "oneOf": [
+                { "type": "null" },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "query",
+                    "matched_terms",
+                    "matched_lines",
+                    "windows_returned",
+                    "truncated"
+                  ],
+                  "properties": {
+                    "query": { "type": "string" },
+                    "matched_terms": {
+                      "type": "array",
+                      "items": { "type": "string" }
+                    },
+                    "matched_lines": { "type": "integer", "minimum": 0 },
+                    "windows_returned": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean" }
+                  }
+                }
+              ]
+            },
+            "short_entry_hint": { "type": ["string", "null"] },
             "cache_info": {
               "$ref": "common.schema.json#/$defs/cacheInfo"
             }

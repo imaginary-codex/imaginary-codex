@@ -1,9 +1,17 @@
 import { z } from 'zod';
-import type {
-  GetEntryOutlineInput,
-  ReadEntrySectionsInput,
-  SearchLoreInput,
+import {
+  ENTRY_TYPES,
+  type FindLoreRelationsInput,
+  type GetEntryOutlineInput,
+  type ReadEntrySectionsInput,
+  type SearchLoreInput,
 } from './v1.js';
+
+const entryTypesSchema = z
+  .array(z.enum(ENTRY_TYPES))
+  .min(1)
+  .max(8)
+  .optional();
 
 export const searchLoreInputSchema = z
   .object({
@@ -11,6 +19,7 @@ export const searchLoreInputSchema = z
     lang: z.enum(['zh', 'en', 'both']).optional(),
     limit: z.number().int().min(1).max(15).optional(),
     include_top_outline: z.boolean().optional(),
+    entry_types: entryTypesSchema,
   })
   .strict();
 
@@ -19,6 +28,8 @@ export const getEntryOutlineInputSchema = z
     title: z.string().trim().min(1).max(200),
     source: z.enum(['bwiki', 'fandom']),
     include_cross_lang: z.boolean().optional(),
+    filter_keyword: z.string().trim().min(1).max(100).optional(),
+    include_h3: z.boolean().optional(),
   })
   .strict();
 
@@ -31,11 +42,29 @@ export const readEntrySectionsInputSchema = z
       .min(1)
       .max(10)
       .optional(),
+    section_headings: z
+      .array(z.string().trim().min(1))
+      .min(1)
+      .max(10)
+      .optional(),
     keyword: z.string().trim().min(1).max(100).optional(),
     cursor: z.string().trim().min(1).max(256).optional(),
     max_tokens: z.number().int().min(1).optional(),
     include_citations: z.boolean().optional(),
     include_change_history: z.boolean().optional(),
+    include_internal_links: z.boolean().optional(),
+    max_bytes: z.number().int().min(2048).max(24576).optional(),
+    auto_expand_short_entry: z.boolean().optional(),
+  })
+  .strict();
+
+export const findLoreRelationsInputSchema = z
+  .object({
+    entity: z.string().trim().min(1).max(200),
+    co_entity: z.string().trim().min(1).max(200).optional(),
+    lang: z.enum(['zh', 'en', 'both']).optional(),
+    entry_types: entryTypesSchema,
+    limit: z.number().int().min(1).max(20).optional(),
   })
   .strict();
 
@@ -82,14 +111,25 @@ export function validateReadEntrySectionsInput(
   const data = parsed.data;
   const hasSelector =
     (data.section_ids !== undefined && data.section_ids.length > 0) ||
+    (data.section_headings !== undefined && data.section_headings.length > 0) ||
     data.keyword !== undefined ||
     data.cursor !== undefined;
   if (!hasSelector) {
     return {
       ok: false,
       message:
-        'Provide at least one of `section_ids`, `keyword`, or `cursor`. Call `get_entry_outline` first to select specific sections.',
+        'Provide at least one of `section_ids`, `section_headings`, `keyword`, or `cursor`. Call `get_entry_outline` first to select specific sections.',
     };
   }
   return { ok: true, value: data };
+}
+
+export function validateFindLoreRelationsInput(
+  raw: unknown,
+): ValidationResult<FindLoreRelationsInput> {
+  const parsed = findLoreRelationsInputSchema.safeParse(raw);
+  if (!parsed.success) {
+    return { ok: false, message: formatZodError(parsed.error) };
+  }
+  return { ok: true, value: parsed.data };
 }

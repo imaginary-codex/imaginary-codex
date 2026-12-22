@@ -152,4 +152,74 @@ describe('Phase 2C: Pure-file JSON TTL disk cache (cache-ttl.test.ts)', () => {
     expect(stats.enabled).toBe(false);
     expect(stats.entryCount).toBe(0);
   });
+
+  it('v0.2 U9: isolates entries by schemaVersion prefix and avoids repeated full-directory scans on steady-state writes', async () => {
+    const cacheDir = await makeTempCacheDir();
+    const clock = new VirtualClock(1_700_000_000_000);
+
+    // Simulate a legacy v1 cache entry on disk
+    const cacheV1 = new FileJsonCache({
+      cacheDir,
+      schemaVersion: 'v1',
+      clock,
+    });
+    await cacheV1.set('pages', 'bwiki:旧版词条', { legacy: true }, 86_400);
+
+    // Reading with current v2 cache MUST NOT return stale v1 entry
+    const cacheV2 = new FileJsonCache({ cacheDir, clock });
+    expect(await cacheV2.get('pages', 'bwiki:旧版词条')).toBeNull();
+
+    // Perform 20 steady-state writes well within maxBytes -> only 1 initial hydration scan
+    for (let i = 0; i < 20; i++) {
+      await cacheV2.set('pages', `entry-${i}`, { idx: i }, 86_400);
+    }
+    expect(cacheV2.getDiskScanCount()).toBe(1);
+    const stats = await cacheV2.stats();
+    expect(stats.mode).toBe('disk');
+    expect(stats.schemaVersion).toBe('v2');
+    expect(stats.entryCount).toBe(20);
+  });
+
+  it('v0.2 IMP-09: gracefully falls back to bounded in-memory cache when cacheDir is not writable', async () => {
+    const parentDir = await makeTempCacheDir();
+    // Create a regular file where cacheDir expects a directory -> reliably triggers ENOTDIR/EEXIST across OSes
+    const blockingFilePath = path.join(parentDir, 'not-a-directory');
+    await fs.writeFile(blockingFilePath, 'locked', 'utf8');
+
+    const clock = new VirtualClock(1_700_000_000_000);
+    const cache = new FileJsonCache({
+      cacheDir: blockingFilePath,
+      maxBytes: 1_500,
+      clock,
+    });
+
+    await cache.set('pages', 'mem-a', { body: 'a'.repeat(420) }, 3_600);
+    expect(cache.isMemoryFallbackActive()).toBe(true);
+    expect(cache.getMode()).toBe('memory_fallback');
+    expect(cache.getFallbackReason()).toContain('IMAGINARY_CODEX_CACHE_DIR');
+
+    expect((await cache.get<{ body: string }>('pages', 'mem-a'))?.value.body).toBe(
+      'a'.repeat(420),
+    );
+
+    // LRU eviction still works inside memory fallback
+    clock.advance(1_000);
+    await cache.set('pages', 'mem-b', { body: 'b'.repeat(420) }, 3_600);
+    clock.advance(1_000);
+    await cache.set('pages', 'mem-c', { body: 'c'.repeat(420) }, 3_600);
+
+    expect(await cache.get('pages', 'mem-a')).toBeNull();
+    expect(await cache.get('pages', 'mem-b')).not.toBeNull();
+    expect(await cache.get('pages', 'mem-c')).not.toBeNull();
+
+    const stats = await cache.stats();
+    expect(stats.enabled).toBe(true);
+    expect(stats.mode).toBe('memory_fallback');
+    expect(stats.entryCount).toBe(2);
+    expect(stats.totalBytes).toBeLessThanOrEqual(1_500);
+
+    const cleared = await cache.clear();
+    expect(cleared.removedEntries).toBe(2);
+    expect((await cache.stats()).entryCount).toBe(0);
+  });
 });

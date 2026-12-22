@@ -14,6 +14,18 @@ export interface ProviderSearchCandidate {
   revision_timestamp: string | null;
 }
 
+export interface ProviderBacklinkCandidate {
+  title: string;
+  url: string;
+  source_site: SourceSite;
+  language: Language;
+}
+
+export interface ProviderBacklinksResult {
+  items: ProviderBacklinkCandidate[];
+  has_more: boolean;
+}
+
 export interface ProviderRawPage {
   title: string;
   canonical_title: string;
@@ -77,6 +89,11 @@ export interface LoreProvider {
   search(query: string, limit: number): Promise<ProviderSearchCandidate[]>;
 
   fetchPage(title: string): Promise<ProviderRawPage>;
+
+  /**
+   * Optional main-namespace non-redirect backlinks lookup (v0.2 `find_lore_relations`).
+   */
+  getBacklinks?(title: string, limit: number): Promise<ProviderBacklinksResult>;
 
   probeHealth(): Promise<ProviderHealthProbe>;
 }

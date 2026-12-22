@@ -106,6 +106,45 @@ export function extractCoreEntityToken(query: string): string | null {
   return best;
 }
 
+/**
+ * Extracts up to 2 plausible CJK page-title candidates from a multi-word query
+ * for zero-API-quota CDN/cache probing when BWIKI `/ys/api.php` is in cooldown.
+ */
+function extractCooldownCdnCandidates(query: string): string[] {
+  const tokens = query
+    .split(/[\s　,，、/|]+/)
+    .map((t) => t.trim())
+    .filter(
+      (t) =>
+        t.length >= 2 &&
+        t.length <= 18 &&
+        hasCjk(t) &&
+        !MULTIWORD_STOPWORDS.has(t.toLowerCase()) &&
+        !NATURAL_LANGUAGE_QUESTION_PATTERN.test(t) &&
+        isAllowedBwikiPageUrl(t),
+    );
+
+  if (tokens.length === 0) {
+    return [];
+  }
+
+  const sorted = [...tokens].sort((a, b) => b.length - a.length);
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const token of sorted) {
+    const key = normalizeLookupKey(token);
+    if (key === normalizeLookupKey(query) || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    deduped.push(token);
+    if (deduped.length >= 2) {
+      break;
+    }
+  }
+  return deduped;
+}
+
 const NATURAL_LANGUAGE_QUESTION_PATTERN =
   /[？?]|(?:是什么|为什么|有没有|怎么|哪些|什么样|实装剧情|什么时候)/;
 
@@ -577,6 +616,37 @@ export class LoreSearchEngine {
           message: `BWIKI API search is in cooldown (${apiSnap.retryAfterSeconds}s remaining). Direct CDN page reads and local cache remain available.`,
           retry_after_seconds: apiSnap.retryAfterSeconds,
         });
+
+        // Cooldown CDN/cache direct-read fallback: if query had multiple tokens, probe
+        // up to 2 plausible CJK tokens directly via cache/CDN HTML (zero `/ys/api.php` calls)
+        if (
+          !bwikiPageFailed &&
+          this.circuitBreaker.getSnapshot('bwiki_page').state !== 'OPEN'
+        ) {
+          const cooldownCandidates = extractCooldownCdnCandidates(
+            aliasMatched?.canonical_zh ?? normalizedQuery,
+          );
+          for (const candidateTitle of cooldownCandidates) {
+            addQueried('bwiki');
+            try {
+              const parsed = await this.fetchAndParse('bwiki', candidateTitle);
+              if (parsed) {
+                bwikiDirectPage = parsed;
+                parsedPagesByKey.set(parsed.entry_id, parsed);
+                fallbackApplied = {
+                  type: 'multiword_split',
+                  effective_query: candidateTitle,
+                };
+                break;
+              }
+            } catch (err) {
+              handleBwikiPageError(err);
+              if (bwikiPageFailed) {
+                break;
+              }
+            }
+          }
+        }
       } else {
         const bwikiQuery = aliasMatched?.canonical_zh ?? normalizedQuery;
         addQueried('bwiki');
@@ -657,6 +727,36 @@ export class LoreSearchEngine {
       (!bwikiEnabled || bwikiCompletelyFailed) &&
       (!fandomEnabled || fandomCompletelyFailed)
     ) {
+      // If only BWIKI API search is cooling down while CDN page reads remain available
+      // (single-source zh mode), return RATE_LIMITED_COOLDOWN with actionable CDN guidance
+      // rather than misleading ALL_SOURCES_UNAVAILABLE.
+      const bwikiApiSnap = this.circuitBreaker.getSnapshot('bwiki_api');
+      const bwikiPageSnap = this.circuitBreaker.getSnapshot('bwiki_page');
+      if (
+        bwikiEnabled &&
+        !fandomEnabled &&
+        bwikiApiFailed &&
+        !bwikiPageFailed &&
+        bwikiApiSnap.state === 'OPEN' &&
+        bwikiPageSnap.state !== 'OPEN'
+      ) {
+        return createEnvelope<SearchLoreData, 'search_lore'>({
+          tool: 'search_lore',
+          degraded: true,
+          sources_queried: sourcesQueried,
+          sources_skipped: sourcesSkipped,
+          warnings,
+          error: {
+            code: 'RATE_LIMITED_COOLDOWN',
+            source: 'bwiki',
+            message: `BWIKI API search is in cooldown (${bwikiApiSnap.retryAfterSeconds}s remaining) and no exact CDN page matched "${normalizedQuery}". Direct CDN reads (get_entry_outline / read_entry_sections) and exact-title search_lore remain available; or switch to lang="both" if Fandom is reachable.`,
+            retryable: true,
+            retry_after_seconds: bwikiApiSnap.retryAfterSeconds,
+          },
+          data: null,
+        });
+      }
+
       return createEnvelope<SearchLoreData, 'search_lore'>({
         tool: 'search_lore',
         degraded: true,

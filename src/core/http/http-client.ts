@@ -1,4 +1,4 @@
-import { ProxyAgent, request as undiciRequest, type Dispatcher } from 'undici';
+import { Agent, ProxyAgent, request as undiciRequest, type Dispatcher } from 'undici';
 
 export const DEFAULT_PACKAGE_VERSION = '0.1.0';
 export const DEFAULT_REPOSITORY_URL =
@@ -126,16 +126,22 @@ function shouldBypassProxy(targetUrl: string, noProxyEnv: string | undefined): b
 
 export class UndiciHttpTransport implements HttpTransport {
   private readonly proxyAgents = new Map<string, ProxyAgent>();
+  private readonly directAgent: Agent;
   private readonly env: NodeJS.ProcessEnv;
 
   constructor(env: NodeJS.ProcessEnv = process.env) {
     this.env = env;
+    // Short keep-alive avoids stale socket closures ("other side closed") across 6-10s polite intervals
+    this.directAgent = new Agent({
+      keepAliveTimeout: 4_000,
+      keepAliveMaxTimeout: 4_000,
+    });
   }
 
-  private getDispatcher(targetUrl: string): Dispatcher | undefined {
+  private getDispatcher(targetUrl: string): Dispatcher {
     const noProxy = this.env.NO_PROXY ?? this.env.no_proxy;
     if (shouldBypassProxy(targetUrl, noProxy)) {
-      return undefined;
+      return this.directAgent;
     }
 
     const isHttps = targetUrl.startsWith('https://');
@@ -144,7 +150,7 @@ export class UndiciHttpTransport implements HttpTransport {
       : (this.env.HTTP_PROXY ?? this.env.http_proxy);
 
     if (!proxyUrl) {
-      return undefined;
+      return this.directAgent;
     }
 
     let agent = this.proxyAgents.get(proxyUrl);

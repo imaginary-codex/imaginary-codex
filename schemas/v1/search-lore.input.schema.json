@@ -30,6 +30,26 @@
       "type": "boolean",
       "default": true,
       "description": "When the top-1 match has high confidence, optionally attach a lightweight section outline and lead summary to save a follow-up outline call."
+    },
+    "entry_types": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "book",
+          "weapon",
+          "artifact",
+          "quest",
+          "character",
+          "location",
+          "item",
+          "other"
+        ]
+      },
+      "description": "Optional lore carrier filter/boost (e.g., ['book', 'weapon', 'artifact', 'quest'])."
     }
   }
 }
