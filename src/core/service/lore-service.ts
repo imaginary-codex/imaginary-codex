@@ -24,6 +24,9 @@ import {
   type CacheInfo,
   type CrossLangTitles,
   type ErrorObject,
+  type FindLoreRelationsData,
+  type FindLoreRelationsInput,
+  type FindLoreRelationsOutput,
   type GetEntryOutlineData,
   type GetEntryOutlineInput,
   type GetEntryOutlineOutput,
@@ -59,11 +62,13 @@ import {
 import { estimateTokens, normalizeWikiTitle } from '../parser/text-utils.js';
 import type { ParsedPage } from '../parser/types.js';
 import {
+  validateFindLoreRelationsInput,
   validateGetEntryOutlineInput,
   validateReadEntrySectionsInput,
   validateSearchLoreInput,
 } from '../contracts/validators.js';
 import { AliasRegistry, normalizeLookupKey } from '../search/aliases.js';
+import { LoreRelationEngine } from '../search/relation-engine.js';
 import { LoreSearchEngine } from '../search/search-engine.js';
 
 export interface DoctorReport {
@@ -119,6 +124,7 @@ export class LoreService {
   public readonly fandomProvider: LoreProvider;
   private readonly aliasRegistry: AliasRegistry;
   private readonly searchEngine: LoreSearchEngine;
+  private readonly relationEngine: LoreRelationEngine;
   private readonly clock: Clock;
   private readonly env: NodeJS.ProcessEnv;
   private readonly inFlightPages = new Map<
@@ -128,6 +134,10 @@ export class LoreService {
   private readonly inFlightSearches = new Map<
     string,
     Promise<SearchLoreOutput>
+  >();
+  private readonly inFlightRelations = new Map<
+    string,
+    Promise<FindLoreRelationsOutput>
   >();
   private memoryFallbackWarned = false;
 
@@ -187,6 +197,20 @@ export class LoreService {
       aliasRegistry: this.aliasRegistry,
       configuredSources: this.config.sources,
       searchTtlSeconds: this.config.searchTtlSeconds,
+      clock: this.clock,
+      resolveParsedPage: async (source, title) => {
+        const res = await this.getOrFetchParsedPage(source, title);
+        return res.page;
+      },
+    });
+
+    this.relationEngine = new LoreRelationEngine({
+      bwikiProvider: this.bwikiProvider,
+      fandomProvider: this.fandomProvider,
+      circuitBreaker: this.circuitBreaker,
+      aliasRegistry: this.aliasRegistry,
+      configuredSources: this.config.sources,
+      relationsTtlSeconds: this.config.searchTtlSeconds,
       clock: this.clock,
       resolveParsedPage: async (source, title) => {
         const res = await this.getOrFetchParsedPage(source, title);
@@ -860,6 +884,96 @@ export class LoreService {
         startedAt,
       );
     }
+  }
+
+  public async findLoreRelations(
+    input: FindLoreRelationsInput,
+  ): Promise<FindLoreRelationsOutput> {
+    const startedAt = this.clock.now();
+    const validated = validateFindLoreRelationsInput(input);
+    if (!validated.ok) {
+      return this.finalizeEnvelope(
+        createEnvelope<FindLoreRelationsData, 'find_lore_relations'>({
+          tool: 'find_lore_relations',
+          data: null,
+          error: {
+            code: 'INVALID_INPUT',
+            source: null,
+            message: validated.message,
+            retryable: false,
+          },
+        }),
+        startedAt,
+      );
+    }
+
+    const cleanInput = validated.value;
+    const lang = cleanInput.lang ?? 'both';
+    const limit = cleanInput.limit ?? 10;
+    const entryTypes = cleanInput.entry_types;
+
+    const relationCacheKey = JSON.stringify({
+      entity: normalizeLookupKey(cleanInput.entity),
+      co_entity: cleanInput.co_entity
+        ? normalizeLookupKey(cleanInput.co_entity)
+        : null,
+      lang,
+      limit,
+      entryTypes: entryTypes ? [...entryTypes].sort() : null,
+      sources: this.config.sources,
+    });
+
+    const cachedRelation = await this.cache.get<FindLoreRelationsOutput>(
+      'relations',
+      relationCacheKey,
+    );
+    if (cachedRelation && cachedRelation.value.data) {
+      const cloned: FindLoreRelationsOutput = {
+        ...cachedRelation.value,
+        data: {
+          ...cachedRelation.value.data,
+          cache_info: {
+            ...cachedRelation.value.data.cache_info,
+            hit: true,
+            fetched_at: cachedRelation.fetchedAt,
+            ttl_seconds: cachedRelation.ttlSeconds,
+          },
+        },
+      };
+      return this.finalizeEnvelope(cloned, startedAt);
+    }
+
+    // Deduplicate concurrent identical find_lore_relations calls
+    let inFlight = this.inFlightRelations.get(relationCacheKey);
+    if (!inFlight) {
+      inFlight = (async () => {
+        const result = await this.relationEngine.findRelations({
+          entity: cleanInput.entity,
+          ...(cleanInput.co_entity ? { co_entity: cleanInput.co_entity } : {}),
+          lang,
+          limit,
+          ...(entryTypes ? { entry_types: entryTypes } : {}),
+        });
+
+        // Only cache non-degraded successful responses (8h TTL)
+        if (result.error === null && !result.degraded && result.data !== null) {
+          await this.cache.set(
+            'relations',
+            relationCacheKey,
+            result,
+            this.config.searchTtlSeconds,
+          );
+        }
+
+        return result;
+      })().finally(() => {
+        this.inFlightRelations.delete(relationCacheKey);
+      });
+      this.inFlightRelations.set(relationCacheKey, inFlight);
+    }
+
+    const result = await inFlight;
+    return this.finalizeEnvelope(result, startedAt);
   }
 
   public async runDoctor(): Promise<DoctorReport> {

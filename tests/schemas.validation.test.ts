@@ -20,6 +20,7 @@ import {
   validateFindLoreRelationsInput,
   validateReadEntrySectionsInput,
 } from '../src/core/contracts/validators.js';
+import { getToolDefinitions } from '../src/mcp/server.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCHEMAS_V1_DIR = path.resolve(__dirname, '../schemas/v1');
@@ -357,6 +358,7 @@ describe('schemas/v1 JSON Schema validation & contract alignment', () => {
     };
 
     expect([...TOOL_NAMES]).toEqual(envelope.properties.tool.enum);
+    expect(getToolDefinitions().map((t) => t.name)).toEqual([...TOOL_NAMES]);
     expect([...ERROR_CODES]).toEqual(common.$defs.errorCode?.enum);
     expect([...WARNING_CODES]).toEqual(common.$defs.warningCode?.enum);
     expect([...ENTRY_TYPES]).toEqual(common.$defs.entryType?.enum);

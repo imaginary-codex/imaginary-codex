@@ -1102,7 +1102,10 @@ export class LoreSearchEngine {
           (!bwikiDirectPage || !aliasMatched);
 
         if (needsFandomOtherLangAnchor) {
-          const topFandom = fandomCandidates[0];
+          // Prefer root-level Fandom articles (no `/`) so subpages don't shadow the canonical anchor
+          const topFandom =
+            fandomCandidates.find((c) => !c.title.includes('/')) ??
+            fandomCandidates[0];
           if (topFandom) {
             try {
               const parsedFandom = await this.fetchAndParse(

@@ -20,6 +20,7 @@ import {
   SERVER_INSTRUCTIONS,
   TOOL_DESCRIPTIONS,
   VirtualClock,
+  type FindLoreRelationsOutput,
   type GetEntryOutlineOutput,
   type HttpRequest,
   type HttpResponse,
@@ -68,6 +69,7 @@ function createOutputValidators() {
     search: ajv.compile(load('search-lore.output.schema.json')),
     outline: ajv.compile(load('get-entry-outline.output.schema.json')),
     read: ajv.compile(load('read-entry-sections.output.schema.json')),
+    relations: ajv.compile(load('find-lore-relations.output.schema.json')),
   };
 }
 
@@ -355,6 +357,7 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
         'search_lore',
         'get_entry_outline',
         'read_entry_sections',
+        'find_lore_relations',
       ]);
       for (const tool of listedTools.tools) {
         expect(JSON.stringify(tool.inputSchema)).not.toContain('"$ref"');
@@ -404,6 +407,18 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
       expect(readEnvelope.data?.sections[0]?.provenance).toBe(
         'ingame_text_transcribed',
       );
+
+      const callRelations = await client.callTool({
+        name: 'find_lore_relations',
+        arguments: { entity: '青铜星穹馆藏', lang: 'zh', limit: 5 },
+      });
+      const relationsText = (
+        callRelations.content as Array<{ type: string; text: string }>
+      )[0]!.text;
+      const relationsEnvelope = JSON.parse(
+        relationsText,
+      ) as FindLoreRelationsOutput;
+      expect(validators.relations(relationsEnvelope)).toBe(true);
     } finally {
       await client.close();
       await server.close();

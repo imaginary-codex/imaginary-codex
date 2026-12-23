@@ -21,6 +21,8 @@ import {
 import {
   ProviderError,
   type LoreProvider,
+  type ProviderBacklinkCandidate,
+  type ProviderBacklinksResult,
   type ProviderHealthProbe,
   type ProviderRawPage,
   type ProviderSearchCandidate,
@@ -70,6 +72,10 @@ const FANDOM_NOISE_SUBPAGE_PATTERNS: Array<{
     pattern: /(?:^|\/)(?:Avatar|Meal|Shirt)(?:\/|$)/i,
     allowIfQueryMatches: /avatar|meal|shirt/i,
   },
+  {
+    pattern: /^Taking Pictures and Recounting Good Times\//i,
+    allowIfQueryMatches: /taking pictures|recounting good times|birthday/i,
+  },
 ];
 
 interface MediaWikiSearchItem {
@@ -87,6 +93,22 @@ interface FandomSearchResponse {
   error?: MediaWikiApiError;
   query?: {
     search?: MediaWikiSearchItem[];
+  };
+}
+
+interface MediaWikiBacklinkItem {
+  pageid?: number;
+  ns?: number;
+  title?: string;
+}
+
+interface FandomBacklinksResponse {
+  error?: MediaWikiApiError;
+  continue?: {
+    blcontinue?: string;
+  };
+  query?: {
+    backlinks?: MediaWikiBacklinkItem[];
   };
 }
 
@@ -173,6 +195,10 @@ export class FandomProvider implements LoreProvider {
     Promise<ProviderSearchCandidate[]>
   >();
   private readonly inFlightPages = new Map<string, Promise<ProviderRawPage>>();
+  private readonly inFlightBacklinks = new Map<
+    string,
+    Promise<ProviderBacklinksResult>
+  >();
 
   constructor(options: FandomProviderOptions) {
     this.httpClient = options.httpClient;
@@ -505,6 +531,72 @@ export class FandomProvider implements LoreProvider {
       revision_timestamp: null,
       categories,
       fetched_at: new Date(this.clock.now()).toISOString(),
+    };
+  }
+
+  public async getBacklinks(
+    title: string,
+    limit: number,
+  ): Promise<ProviderBacklinksResult> {
+    const cleanTitle = normalizeWikiTitle(title);
+    if (!cleanTitle) {
+      return { items: [], has_more: false };
+    }
+
+    const effectiveLimit = Math.min(500, Math.max(1, Math.floor(limit)));
+    const dedupeKey = `${cleanTitle.toLowerCase()}::${effectiveLimit}`;
+    const existing = this.inFlightBacklinks.get(dedupeKey);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = this.executeGetBacklinks(cleanTitle, effectiveLimit).finally(
+      () => {
+        this.inFlightBacklinks.delete(dedupeKey);
+      },
+    );
+    this.inFlightBacklinks.set(dedupeKey, promise);
+    return promise;
+  }
+
+  private async executeGetBacklinks(
+    cleanTitle: string,
+    effectiveLimit: number,
+  ): Promise<ProviderBacklinksResult> {
+    const payload = await this.requestApiJson<FandomBacklinksResponse>({
+      action: 'query',
+      list: 'backlinks',
+      bltitle: cleanTitle,
+      blnamespace: 0,
+      blfilterredir: 'nonredirects',
+      bllimit: effectiveLimit,
+    });
+
+    const rawItems = payload.query?.backlinks ?? [];
+    const items: ProviderBacklinkCandidate[] = [];
+    const seen = new Set<string>();
+
+    for (const item of rawItems) {
+      const candidateTitle = item.title ? normalizeWikiTitle(item.title) : '';
+      if (!candidateTitle) {
+        continue;
+      }
+      const key = candidateTitle.toLowerCase();
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      items.push({
+        title: candidateTitle,
+        url: buildFandomPageUrl(candidateTitle),
+        source_site: 'fandom',
+        language: 'en',
+      });
+    }
+
+    return {
+      items,
+      has_more: Boolean(payload.continue?.blcontinue),
     };
   }
 
