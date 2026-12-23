@@ -31,7 +31,7 @@ export const FANDOM_ITEM_CANONICAL_LORE_HEADINGS =
   /^(?:lore|description|story|text(?:\s+in\b.*)?|content|flavor text|item description|piece descriptions?|flower of life|plume of death|sands of eon|goblet of eonothem|circlet of logos)$/i;
 
 export const BWIKI_NOTES_TRIVIA_HEADINGS =
-  /^(?:注释|注记|考据|杂谈|花絮|彩蛋|琐事|参考|参考资料|参考文献|多语言|其他语言|实装记录|更新记录|版本记录|相关词条|导航|图集|画廊)$/;
+  /^(?:注释|注记|考据|人物考据|角色考据|背景考据|杂谈|花絮|彩蛋|琐事|琐闻|备注|参考|参考资料|参考文献|多语言|其他语言|实装记录|更新记录|版本记录|相关词条|导航|图集|画廊)$/;
 
 export const BWIKI_QUEST_DIALOGUE_HEADINGS =
   /^(?:任务剧情|剧情对话|任务对话|对话剧情|剧情文本|过场动画|剧情内容|任务流程与对话)$/;

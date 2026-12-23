@@ -38,6 +38,7 @@ import {
   type SourceSite,
   type ToolName,
   type WarningItem,
+  type WikiLinkTarget,
 } from '../contracts/v1.js';
 import { SessionCircuitBreaker } from '../http/circuit-breaker.js';
 import { type Clock, systemClock } from '../http/clock.js';
@@ -47,10 +48,15 @@ import {
 } from '../http/http-client.js';
 import { parseWikiPage, toOutlineData } from '../parser/page-parser.js';
 import {
+  DEFAULT_MAX_BYTES,
+  HARD_MAX_BYTES_CAP,
+  MIN_MAX_BYTES,
   readParsedEntrySections,
+  resolveSectionIdByHeading,
   SectionReaderInputError,
+  sliceTextToByteBudget,
 } from '../parser/section-reader.js';
-import { normalizeWikiTitle } from '../parser/text-utils.js';
+import { estimateTokens, normalizeWikiTitle } from '../parser/text-utils.js';
 import type { ParsedPage } from '../parser/types.js';
 import {
   validateGetEntryOutlineInput,
@@ -262,6 +268,120 @@ export class LoreService {
 
   private buildPageCacheKey(source: SourceSite, title: string): string {
     return `${source}:${normalizeLookupKey(title)}`;
+  }
+
+  /**
+   * Zero-network-cost enrichment (IMP-03): when a disambiguation or citation target
+   * specifies `target_section` and its target page is already in local cache, attach
+   * the exact `section_id` so the caller can read it in one hop.
+   */
+  private async enrichWikiLinkTargetsWithCachedSectionIds(
+    targets: WikiLinkTarget[],
+    cachedPagesMemo: Map<string, ParsedPage | null>,
+  ): Promise<WikiLinkTarget[]> {
+    if (targets.length === 0) {
+      return targets;
+    }
+
+    const enriched: WikiLinkTarget[] = [];
+    for (const target of targets) {
+      if (!target.target_section || target.section_id) {
+        enriched.push(target);
+        continue;
+      }
+
+      const cacheKey = this.buildPageCacheKey(
+        target.source_site,
+        target.target_title,
+      );
+      let cachedPage: ParsedPage | null;
+      if (cachedPagesMemo.has(cacheKey)) {
+        cachedPage = cachedPagesMemo.get(cacheKey) ?? null;
+      } else {
+        const hit = await this.cache.get<ParsedPage>('pages', cacheKey);
+        cachedPage = hit?.value ?? null;
+        cachedPagesMemo.set(cacheKey, cachedPage);
+      }
+
+      if (cachedPage) {
+        const resolvedId = resolveSectionIdByHeading(
+          cachedPage,
+          target.target_section,
+        );
+        if (resolvedId) {
+          enriched.push({
+            ...target,
+            section_id: resolvedId,
+          });
+          continue;
+        }
+      }
+      enriched.push(target);
+    }
+    return enriched;
+  }
+
+  /**
+   * Finalizes exact `response_bytes` on a `read_entry_sections` envelope and ensures
+   * the full serialized JSON (including envelope headers, warnings, and enriched targets)
+   * stays strictly within `max_bytes`.
+   */
+  private enforceFinalReadResponseBytes(
+    envelope: ReadEntrySectionsOutput,
+    maxBytes: number,
+  ): ReadEntrySectionsOutput {
+    const data = envelope.data;
+    if (!data) {
+      return envelope;
+    }
+
+    const measure = () => Buffer.byteLength(JSON.stringify(envelope), 'utf8');
+
+    // Reserve placeholder digits for `response_bytes` so measurement is accurate
+    data.response_bytes = maxBytes;
+    if (measure() > maxBytes) {
+      data.token_budget.truncated = true;
+      if (
+        !envelope.warnings.some((w) => w.code === 'CONTENT_TRUNCATED_BY_BUDGET')
+      ) {
+        envelope.warnings.push({
+          code: 'CONTENT_TRUNCATED_BY_BUDGET',
+          source: data.source_site,
+          message: `Returned payload reached the ${maxBytes}-byte budget and was trimmed.`,
+        });
+      }
+
+      while (data.citations.length > 0 && measure() > maxBytes) {
+        data.citations.pop();
+      }
+      for (let i = data.sections.length - 1; i >= 0 && measure() > maxBytes; i--) {
+        const sec = data.sections[i];
+        if (sec && sec.internal_links.length > 0) {
+          sec.internal_links = [];
+        }
+      }
+      if (data.sections.length > 0 && measure() > maxBytes) {
+        const last = data.sections[data.sections.length - 1]!;
+        const excess = measure() - maxBytes;
+        const currentContentBytes = Buffer.byteLength(
+          JSON.stringify(last.content),
+          'utf8',
+        );
+        const targetBytes = Math.max(120, currentContentBytes - excess - 32);
+        last.content = sliceTextToByteBudget(last.content, targetBytes);
+        last.estimated_tokens = estimateTokens(last.content);
+        last.truncated = true;
+        data.token_budget.estimated_returned = data.sections.reduce(
+          (sum, s) => sum + s.estimated_tokens,
+          0,
+        );
+      }
+    }
+
+    // Two-pass exact byte stamp (stabilizes integer digit length)
+    data.response_bytes = measure();
+    data.response_bytes = measure();
+    return envelope;
   }
 
   private async getOrFetchParsedPage(
@@ -498,6 +618,28 @@ export class LoreService {
     }
 
     const result = await inFlight;
+    if (result.data) {
+      const memo = new Map<string, ParsedPage | null>();
+      for (const item of result.data.results) {
+        if (item.disambiguation_targets.length > 0) {
+          item.disambiguation_targets =
+            await this.enrichWikiLinkTargetsWithCachedSectionIds(
+              item.disambiguation_targets,
+              memo,
+            );
+        }
+      }
+      if (
+        result.data.top_entry_preview &&
+        result.data.top_entry_preview.disambiguation_targets.length > 0
+      ) {
+        result.data.top_entry_preview.disambiguation_targets =
+          await this.enrichWikiLinkTargetsWithCachedSectionIds(
+            result.data.top_entry_preview.disambiguation_targets,
+            memo,
+          );
+      }
+    }
     return this.finalizeEnvelope(result, startedAt);
   }
 
@@ -522,7 +664,8 @@ export class LoreService {
       );
     }
 
-    const { title, source } = validated.value;
+    const cleanInput = validated.value;
+    const { title, source } = cleanInput;
 
     if (!this.isSourceConfigured(source)) {
       return this.finalizeEnvelope(
@@ -544,11 +687,19 @@ export class LoreService {
 
     try {
       const { page, cacheInfo } = await this.getOrFetchParsedPage(source, title);
-      const outline = toOutlineData(
-        page,
-        cacheInfo,
-        input.include_cross_lang ?? true,
-      );
+      const outline = toOutlineData(page, cacheInfo, {
+        includeCrossLang: cleanInput.include_cross_lang ?? true,
+        filterKeyword: cleanInput.filter_keyword,
+        includeH3: cleanInput.include_h3,
+      });
+
+      if (outline.disambiguation_targets.length > 0) {
+        outline.disambiguation_targets =
+          await this.enrichWikiLinkTargetsWithCachedSectionIds(
+            outline.disambiguation_targets,
+            new Map<string, ParsedPage | null>(),
+          );
+      }
 
       const warnings: WarningItem[] = [...page.warnings];
       if (source === 'bwiki') {
@@ -631,6 +782,26 @@ export class LoreService {
         cacheInfo,
       );
 
+      // Enrich citation and internal-link targets with cached section_id at zero network cost
+      const memo = new Map<string, ParsedPage | null>();
+      for (const cit of data.citations) {
+        if (cit.targets.length > 0) {
+          cit.targets = await this.enrichWikiLinkTargetsWithCachedSectionIds(
+            cit.targets,
+            memo,
+          );
+        }
+      }
+      for (const sec of data.sections) {
+        if (sec.internal_links.length > 0) {
+          sec.internal_links =
+            await this.enrichWikiLinkTargetsWithCachedSectionIds(
+              sec.internal_links,
+              memo,
+            );
+        }
+      }
+
       const mergedWarnings: WarningItem[] = [...warnings];
       if (source === 'bwiki') {
         mergedWarnings.push({
@@ -640,7 +811,7 @@ export class LoreService {
         });
       }
 
-      return this.finalizeEnvelope(
+      const finalized = this.finalizeEnvelope(
         createEnvelope<ReadEntrySectionsData, 'read_entry_sections'>({
           tool: 'read_entry_sections',
           degraded: false,
@@ -651,6 +822,15 @@ export class LoreService {
         }),
         startedAt,
       );
+
+      const maxBytes = Math.min(
+        HARD_MAX_BYTES_CAP,
+        Math.max(
+          MIN_MAX_BYTES,
+          Math.floor(cleanInput.max_bytes ?? DEFAULT_MAX_BYTES),
+        ),
+      );
+      return this.enforceFinalReadResponseBytes(finalized, maxBytes);
     } catch (err) {
       if (err instanceof SectionReaderInputError) {
         return this.finalizeEnvelope(

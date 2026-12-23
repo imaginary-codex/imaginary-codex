@@ -693,4 +693,184 @@ describe('Phase 2A: DOM sanitization, unified H2/H3 parsing, citations & conserv
     expect(noteCit?.label).toBe('[Note 1]');
     expect(refCit?.label).toBe('[1]');
   });
+
+  it('v0.2 Phase 2A (IMP-07): maps BWIKI 人物考据/考据/彩蛋/备注/琐闻 deterministically to wiki_notes_trivia while preserving 0% L1 false positives', () => {
+    const bwikiChar = parseWikiPage(
+      makeRawPage({
+        source_site: 'bwiki',
+        title: '虚构旅伴',
+        url: 'https://wiki.biligame.com/ys/%E8%99%9A%E6%9E%84%E6%97%85%E4%BC%B4',
+        categories: ['角色'],
+        html: `<div class="mw-parser-output">
+          <p>虚构旅伴词条简介。</p>
+          <h2><span class="mw-headline" id="人物考据">人物考据</span></h2>
+          <p>社区整理的命名与意象考据讨论。</p>
+          <h2><span class="mw-headline" id="彩蛋">彩蛋</span></h2>
+          <p>语音与界面彩蛋整理。</p>
+          <h2><span class="mw-headline" id="备注">备注</span></h2>
+          <p>补充说明文字。</p>
+          <h2><span class="mw-headline" id="琐闻">琐闻</span></h2>
+          <p>趣味琐闻条目。</p>
+          <h2><span class="mw-headline" id="混写考据">考据</span></h2>
+          <pre>虚构引文（编者按：此处为社区推测）</pre>
+        </div>`,
+      }),
+    );
+
+    expect(
+      bwikiChar.sections.find((s) => s.heading === '人物考据')?.provenance,
+    ).toBe('wiki_notes_trivia');
+    expect(
+      bwikiChar.sections.find((s) => s.heading === '彩蛋')?.provenance,
+    ).toBe('wiki_notes_trivia');
+    expect(
+      bwikiChar.sections.find((s) => s.heading === '备注')?.provenance,
+    ).toBe('wiki_notes_trivia');
+    expect(
+      bwikiChar.sections.find((s) => s.heading === '琐闻')?.provenance,
+    ).toBe('wiki_notes_trivia');
+    // Mixed <pre> + 编者按 still triggers conservative downgrade and NEVER becomes L1
+    const mixedTrivia = bwikiChar.sections.find((s) => s.heading === '考据');
+    expect(mixedTrivia?.provenance).toBe('wiki_editorial');
+    expect(mixedTrivia?.downgraded).toBe(true);
+    expect(
+      bwikiChar.sections.some((s) => s.provenance === 'ingame_text_transcribed'),
+    ).toBe(false);
+  });
+
+  it('v0.2 Phase 2A: extracts structured Change History with category and numeric_version on both Fandom and BWIKI without synthesizing from infobox-only version', () => {
+    const fandomPage = parseWikiPage(
+      makeRawPage({
+        source_site: 'fandom',
+        title: 'Synthetic Irminsul Record',
+        url: 'https://genshin-impact.fandom.com/wiki/Synthetic_Irminsul_Record',
+        categories: ['Lore'],
+        html: `<div class="mw-parser-output">
+          <p>Synthetic overview.</p>
+          <h2><span class="mw-headline" id="Change_History">Change History</span></h2>
+          <div class="change-history">
+            <ul>
+              <li>Version 3.2.1 - Updated description after Irminsul memory revision.</li>
+              <li>Version 3.0 - Synthetic Irminsul Record was released.</li>
+              <li>Version 3.3 - Added new voice-over mention in story quest.</li>
+            </ul>
+          </div>
+        </div>`,
+      }),
+    );
+
+    expect(fandomPage.game_version).toBe('3.0');
+    expect(fandomPage.has_change_history).toBe(true);
+    expect(fandomPage.change_history).toEqual([
+      {
+        version: '3.2.1',
+        summary: 'Updated description after Irminsul memory revision.',
+        category: 'text_revision',
+        numeric_version: [3, 2, 1],
+      },
+      {
+        version: '3.0',
+        summary: 'Synthetic Irminsul Record was released.',
+        category: 'release',
+        numeric_version: [3, 0],
+      },
+      {
+        version: '3.3',
+        summary: 'Added new voice-over mention in story quest.',
+        category: 'lore_update',
+        numeric_version: [3, 3],
+      },
+    ]);
+
+    const bwikiWithHistory = parseWikiPage(
+      makeRawPage({
+        source_site: 'bwiki',
+        title: '虚构沿革条目',
+        url: 'https://wiki.biligame.com/ys/%E8%99%9A%E6%9E%84%E6%B2%BF%E9%9D%A9%E6%9D%A1%E7%9B%AE',
+        categories: ['角色'],
+        html: `<div class="mw-parser-output">
+          <p>虚构角色简介。</p>
+          <h2><span class="mw-headline" id="更新记录">更新记录</span></h2>
+          <ul>
+            <li>3.2版本：世界树剧情后修改了部分描述文本。</li>
+            <li>3.0版本：角色正式实装。</li>
+          </ul>
+        </div>`,
+      }),
+    );
+
+    expect(bwikiWithHistory.game_version).toBe('3.0');
+    expect(bwikiWithHistory.has_change_history).toBe(true);
+    expect(bwikiWithHistory.change_history).toEqual([
+      {
+        version: '3.2',
+        summary: '世界树剧情后修改了部分描述文本。',
+        category: 'text_revision',
+        numeric_version: [3, 2],
+      },
+      {
+        version: '3.0',
+        summary: '角色正式实装。',
+        category: 'release',
+        numeric_version: [3, 0],
+      },
+    ]);
+
+    // Infobox-only 实装版本 keeps game_version populated while has_change_history remains false
+    const bwikiInfoboxOnly = parseWikiPage(
+      makeRawPage({
+        source_site: 'bwiki',
+        title: '虚构普通道具',
+        url: 'https://wiki.biligame.com/ys/%E8%99%9A%E6%9E%84%E6%99%AE%E9%80%9A%E9%81%93%E5%85%B7',
+        categories: ['任务道具'],
+        html: `<div class="mw-parser-output">
+          <table class="wikitable"><tr><th>实装版本</th><td>2.4</td></tr></table>
+          <p>无更新记录章节。</p>
+        </div>`,
+      }),
+    );
+    expect(bwikiInfoboxOnly.game_version).toBe('2.4');
+    expect(bwikiInfoboxOnly.has_change_history).toBe(false);
+    expect(bwikiInfoboxOnly.change_history).toEqual([]);
+
+    // Grouped Fandom `.change-history-content` with version headers + <ul> details & UI chrome stripped
+    const fandomGroupedCh = parseWikiPage(
+      makeRawPage({
+        source_site: 'fandom',
+        title: 'Synthetic Silver Casket',
+        url: 'https://genshin-impact.fandom.com/wiki/Synthetic_Silver_Casket',
+        categories: ['Quest Items'],
+        html: `<div class="mw-parser-output">
+          <div class="change-history">
+            <div class="change-history-header">
+              <div>Released in <b><a href="/wiki/Version/1.2">Version 1.2</a></b></div>
+              <div>[<a href="/wiki/Synthetic_Silver_Casket/Change_History?action=edit">Edit History</a>]</div>
+            </div>
+            <div class="change-history-content">
+              <a href="/wiki/Version_3.3">Version 3.3</a>
+              <ul><li>The item's name was adjusted back to "Synthetic Silver Casket."</li></ul>
+              <hr />
+              <p><a href="/wiki/Version_1.5">Version 1.5</a></p>
+              <ul><li>The English description was adjusted to correct a mistranslated line.</li></ul>
+              <hr />
+              <p><a href="/wiki/Version_1.2">Version 1.2</a></p>
+              <ul><li>Synthetic Silver Casket was released.</li></ul>
+            </div>
+          </div>
+        </div>`,
+      }),
+    );
+
+    expect(fandomGroupedCh.game_version).toBe('1.2');
+    expect(fandomGroupedCh.change_history).toHaveLength(3);
+    expect(fandomGroupedCh.change_history[0]).toEqual({
+      version: '3.3',
+      summary: 'The item\'s name was adjusted back to "Synthetic Silver Casket."',
+      category: 'text_revision',
+      numeric_version: [3, 3],
+    });
+    expect(fandomGroupedCh.change_history[1]?.category).toBe('text_revision');
+    expect(fandomGroupedCh.change_history[2]?.category).toBe('release');
+    expect(JSON.stringify(fandomGroupedCh.change_history)).not.toContain('Edit History');
+  });
 });

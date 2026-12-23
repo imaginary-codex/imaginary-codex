@@ -194,7 +194,78 @@ function toOutlineSections(page: ParsedPage): SectionOutlineItem[] {
   }));
 }
 
-function toTopEntryPreview(page: ParsedPage): TopEntryPreview {
+export const MAX_TOP_PREVIEW_SECTIONS = 8;
+
+const PREVIEW_LOW_PRIORITY_HEADING_PATTERN =
+  /^(?:gallery|other languages|references|navigation|external links?|video guides?|soundtracks?|change history|see also|画廊|图集|多语言|其他语言|参考资料|参考文献|参考|导航|实装记录|更新记录|版本记录|相关词条)$/i;
+
+function selectTopPreviewSections(
+  page: ParsedPage,
+  query?: string,
+): {
+  sections: SectionOutlineItem[];
+  totalSections: number;
+  truncated: boolean;
+} {
+  const allOutline = toOutlineSections(page);
+  const totalSections = allOutline.length;
+  if (totalSections <= MAX_TOP_PREVIEW_SECTIONS) {
+    return {
+      sections: allOutline,
+      totalSections,
+      truncated: false,
+    };
+  }
+
+  const queryTerms = (query ?? '')
+    .split(/[\s　,，、/|]+/)
+    .map((t) => normalizeMiddleDot(t).toLowerCase())
+    .filter((t) => t.length >= 2 && !MULTIWORD_STOPWORDS.has(t));
+
+  const scored = allOutline.map((sec, idx) => {
+    let score = 0;
+    const normHeading = normalizeMiddleDot(sec.heading).toLowerCase();
+    const normAnchor = normalizeMiddleDot(sec.anchor.replace(/_/g, ' ')).toLowerCase();
+
+    if (sec.section_id === '__lead__') {
+      score += 1000;
+    }
+    if (queryTerms.length > 0) {
+      for (const term of queryTerms) {
+        if (normHeading.includes(term) || normAnchor.includes(term)) {
+          score += 500;
+        }
+      }
+    }
+    if (sec.preliminary_provenance === 'ingame_text_transcribed') {
+      score += 120;
+    }
+    if (sec.level === 2) {
+      score += 60;
+    }
+    if (PREVIEW_LOW_PRIORITY_HEADING_PATTERN.test(sec.heading.trim())) {
+      score -= 100;
+    }
+    // Mild early-section preference as tie-breaker
+    score -= idx * 0.5;
+    return { sec, idx, score };
+  });
+
+  const chosen = scored
+    .sort((a, b) => b.score - a.score)
+    .slice(0, MAX_TOP_PREVIEW_SECTIONS)
+    .sort((a, b) => a.idx - b.idx)
+    .map((item) => item.sec);
+
+  return {
+    sections: chosen,
+    totalSections,
+    truncated: chosen.length < totalSections,
+  };
+}
+
+function toTopEntryPreview(page: ParsedPage, query?: string): TopEntryPreview {
+  const preview = selectTopPreviewSections(page, query);
   return {
     entry_id: page.entry_id,
     source_site: page.source_site,
@@ -202,12 +273,14 @@ function toTopEntryPreview(page: ParsedPage): TopEntryPreview {
     url: page.url,
     summary: truncateSummary(page.lead_summary, 1200),
     total_estimated_tokens: page.total_estimated_tokens,
-    sections: toOutlineSections(page),
+    sections: preview.sections,
     cross_lang_titles: page.cross_lang_titles,
     disambiguation_targets: page.disambiguation_targets,
     game_version: page.game_version,
     revision_id: page.revision_id,
     revision_timestamp: page.revision_timestamp,
+    total_sections: preview.totalSections,
+    sections_truncated: preview.truncated,
   };
 }
 
@@ -970,7 +1043,7 @@ export class LoreSearchEngine {
       }
 
       if (topParsed) {
-        topEntryPreview = toTopEntryPreview(topParsed);
+        topEntryPreview = toTopEntryPreview(topParsed, normalizedQuery);
         if (hasAlignedPair && topResult.cross_lang_titles) {
           topEntryPreview.cross_lang_titles = topResult.cross_lang_titles;
         }

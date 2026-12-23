@@ -2,6 +2,7 @@ import * as cheerio from 'cheerio';
 import {
   SOURCE_METADATA,
   type CacheInfo,
+  type EntryType,
   type GetEntryOutlineData,
   type SectionOutlineItem,
   type WarningItem,
@@ -17,6 +18,7 @@ import { inferPageType } from './provenance.js';
 import { resolveContentRoot, sanitizeContentDom } from './sanitizer.js';
 import { splitAndClassifySections } from './section-splitter.js';
 import {
+  normalizeMiddleDot,
   normalizeWikiTitle,
   preprocessRawHtml,
   truncateSummary,
@@ -257,15 +259,111 @@ export function parseWikiPage(rawPage: ProviderRawPage): ParsedPage {
   };
 }
 
+export const LARGE_OUTLINE_SECTION_THRESHOLD = 25;
+export const LARGE_OUTLINE_TOKEN_THRESHOLD = 10_000;
+
+export interface OutlineProjectionOptions {
+  includeCrossLang?: boolean;
+  filterKeyword?: string;
+  includeH3?: boolean;
+}
+
 /**
- * Projects a `ParsedPage` into the `get_entry_outline` v1 contract payload.
+ * Maps internal `PageType` + categories/title into the v1 contract `EntryType`.
+ */
+export function inferEntryType(page: ParsedPage): EntryType {
+  switch (page.page_type) {
+    case 'book':
+    case 'weapon':
+    case 'artifact':
+    case 'quest':
+    case 'item':
+      return page.page_type;
+    default:
+      break;
+  }
+
+  const cats = page.categories;
+  const isLocation =
+    cats.some((c) =>
+      /^(?:locations?|regions?|areas?|subareas?|nations?|domains?|地点|地区|区域|地理|国家|秘境)$/i.test(
+        c.trim(),
+      ),
+    ) || /[·・]地理$/.test(page.canonical_title);
+  if (isLocation) {
+    return 'location';
+  }
+
+  const isCharacter = cats.some((c) =>
+    /^(?:characters?|playable characters?|npcs?|historical characters?|gods?|archons?|角色|人物|NPC|神明|未实装)$/i.test(
+      c.trim(),
+    ),
+  );
+  if (isCharacter) {
+    return 'character';
+  }
+
+  return 'other';
+}
+
+function matchesOutlineFilter(
+  section: { heading: string; anchor: string },
+  filterTerms: string[],
+): boolean {
+  const haystack = `${normalizeMiddleDot(section.heading)} ${normalizeMiddleDot(
+    section.anchor.replace(/_/g, ' '),
+  )}`.toLowerCase();
+  return filterTerms.some((term) => haystack.includes(term));
+}
+
+/**
+ * Projects a `ParsedPage` into the `get_entry_outline` v1 contract payload,
+ * applying optional `filter_keyword` filtering and automatic H3 collapsing on
+ * large index pages (>25 sections or >10k estimated tokens).
  */
 export function toOutlineData(
   page: ParsedPage,
   cacheInfo: CacheInfo,
-  includeCrossLang = true,
+  includeCrossLangOrOptions: boolean | OutlineProjectionOptions = true,
 ): GetEntryOutlineData {
-  const outlineSections: SectionOutlineItem[] = page.sections.map((s) => ({
+  const options: OutlineProjectionOptions =
+    typeof includeCrossLangOrOptions === 'boolean'
+      ? { includeCrossLang: includeCrossLangOrOptions }
+      : includeCrossLangOrOptions;
+
+  const includeCrossLang = options.includeCrossLang ?? true;
+  const rawFilter = options.filterKeyword?.trim() ?? '';
+  const filterTerms = rawFilter
+    ? normalizeMiddleDot(rawFilter)
+        .toLowerCase()
+        .split(/[\s　]+/)
+        .filter(Boolean)
+    : [];
+
+  const totalSections = page.sections.length;
+  const isLargePage =
+    totalSections > LARGE_OUTLINE_SECTION_THRESHOLD ||
+    page.total_estimated_tokens > LARGE_OUTLINE_TOKEN_THRESHOLD;
+
+  const hasAnyH3 = page.sections.some((s) => s.level === 3);
+  const shouldCollapseH3 =
+    options.includeH3 === false
+      ? true
+      : options.includeH3 === true
+        ? false
+        : filterTerms.length === 0 && isLargePage;
+
+  let projectedSections = page.sections;
+  if (shouldCollapseH3) {
+    projectedSections = projectedSections.filter((s) => s.level !== 3);
+  }
+  if (filterTerms.length > 0) {
+    projectedSections = projectedSections.filter((s) =>
+      matchesOutlineFilter(s, filterTerms),
+    );
+  }
+
+  const outlineSections: SectionOutlineItem[] = projectedSections.map((s) => ({
     section_id: s.section_id,
     anchor: s.anchor,
     heading: s.heading,
@@ -298,6 +396,9 @@ export function toOutlineData(
     total_estimated_tokens: page.total_estimated_tokens,
     sections: outlineSections,
     has_change_history: page.has_change_history,
+    total_sections: totalSections,
+    h3_collapsed: shouldCollapseH3 && hasAnyH3,
+    entry_type: inferEntryType(page),
     cache_info: cacheInfo,
   };
 }

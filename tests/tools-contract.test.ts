@@ -623,4 +623,376 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
     ).toBe(false);
     expect(validators.outline(followUp)).toBe(true);
   });
+
+  it('v0.2 Phase 2A (IMP-01): enforces include_internal_links=false default, strict max_bytes guard with response_bytes, line-level multi-term OR keyword windows, and NO_KEYWORD_MATCH', async () => {
+    const cacheDir = await makeTempDir();
+    const clock = new VirtualClock(1_700_000_000_000);
+
+    // Build a synthetic Fandom page with a giant single-paragraph block + many citations + many internal links
+    const sentences: string[] = [];
+    for (let i = 1; i <= 60; i++) {
+      const marker =
+        i === 12
+          ? 'ALPHA_STAR_KEY'
+          : i === 45
+            ? 'beta_mirror_key'
+            : `filler_clause_${i}`;
+      sentences.push(
+        `Synthetic archive clause ${i} referencing ${marker} across the northern watchtower chronicle.`,
+      );
+    }
+    const citationLinks = Array.from({ length: 12 }, (_, idx) => {
+      const n = idx + 1;
+      return `<sup class="reference"><a href="#cite_note-${n}">[${n}]</a></sup>`;
+    }).join('');
+    const internalLinksHtml = Array.from({ length: 15 }, (_, idx) => {
+      const n = idx + 1;
+      return `<a href="/wiki/Synthetic_Target_${n}">Synthetic Target ${n}</a>`;
+    }).join(' ');
+    const referencesLis = Array.from({ length: 12 }, (_, idx) => {
+      const n = idx + 1;
+      return `<li id="cite_note-${n}">Footnote ${n}: ${'Detailed synthetic archival citation text for byte budget testing. '.repeat(3)}<a href="/wiki/Synthetic_Book_${n}">Synthetic Book ${n}</a></li>`;
+    }).join('\n');
+
+    const heavyHtml = `<div class="mw-parser-output">
+      <p>Lead summary.</p>
+      <h2><span class="mw-headline" id="Chronicle_Notes">Chronicle Notes</span></h2>
+      <p>${sentences.join(' ')} ${citationLinks} ${internalLinksHtml}</p>
+      <h2><span class="mw-headline" id="References">References</span></h2>
+      <ol class="references">${referencesLis}</ol>
+    </div>`;
+
+    const transport = new RecordingMockTransport(() => ({
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        parse: {
+          title: 'Heavy Synthetic Archive',
+          revid: 9001,
+          categories: [{ category: 'Lore' }],
+          text: heavyHtml,
+        },
+      }),
+    }));
+
+    const service = new LoreService({
+      config: loadRuntimeConfig({ IMAGINARY_CODEX_CACHE_DIR: cacheDir }),
+      transport,
+      clock,
+    });
+
+    // 1. Default read omits internal_links (empty array) and enforces max_bytes=3072 strictly
+    const byteBounded = await service.readEntrySections({
+      title: 'Heavy Synthetic Archive',
+      source: 'fandom',
+      section_ids: ['s1'],
+      max_bytes: 3_072,
+    });
+    expect(validators.read(byteBounded)).toBe(true);
+    expect(byteBounded.data?.sections[0]?.internal_links).toEqual([]);
+    const actualBytes = Buffer.byteLength(JSON.stringify(byteBounded), 'utf8');
+    expect(byteBounded.data?.response_bytes).toBe(actualBytes);
+    expect(actualBytes).toBeLessThanOrEqual(3_072);
+    expect(byteBounded.data?.token_budget.truncated).toBe(true);
+    expect(
+      byteBounded.warnings.some((w) => w.code === 'CONTENT_TRUNCATED_BY_BUDGET'),
+    ).toBe(true);
+
+    // 2. Opting in to include_internal_links=true returns extracted links within larger byte budget
+    const withLinks = await service.readEntrySections({
+      title: 'Heavy Synthetic Archive',
+      source: 'fandom',
+      section_ids: ['s1'],
+      include_internal_links: true,
+      include_citations: false,
+      max_bytes: 20_000,
+    });
+    expect(validators.read(withLinks)).toBe(true);
+    expect(withLinks.data?.sections[0]?.internal_links.length).toBeGreaterThan(0);
+
+    // 3. True line/sentence-level multi-term OR keyword windowing (case-insensitive)
+    const kwOr = await service.readEntrySections({
+      title: 'Heavy Synthetic Archive',
+      source: 'fandom',
+      keyword: 'alpha_star_key BETA_MIRROR_KEY',
+      include_citations: false,
+    });
+    expect(validators.read(kwOr)).toBe(true);
+    const combinedKwContent = kwOr.data?.sections.map((s) => s.content).join('\n') ?? '';
+    expect(combinedKwContent).toContain('ALPHA_STAR_KEY');
+    expect(combinedKwContent).toContain('beta_mirror_key');
+    expect(kwOr.data?.keyword_match_info?.matched_terms).toEqual([
+      'alpha_star_key',
+      'BETA_MIRROR_KEY',
+    ]);
+    expect(kwOr.data?.keyword_match_info?.matched_lines).toBe(2);
+    expect(kwOr.data?.keyword_match_info?.windows_returned).toBe(2);
+    expect(kwOr.data?.response_bytes).toBeLessThan(8_000);
+
+    // 4. Zero-match keyword emits NO_KEYWORD_MATCH diagnostic warning
+    const kwMiss = await service.readEntrySections({
+      title: 'Heavy Synthetic Archive',
+      source: 'fandom',
+      keyword: 'NONEXISTENT_PHRASE_XYZ',
+    });
+    expect(validators.read(kwMiss)).toBe(true);
+    expect(kwMiss.data?.sections).toEqual([]);
+    expect(kwMiss.data?.keyword_match_info?.matched_lines).toBe(0);
+    expect(kwMiss.data?.keyword_match_info?.windows_returned).toBe(0);
+    expect(kwMiss.warnings.some((w) => w.code === 'NO_KEYWORD_MATCH')).toBe(true);
+  });
+
+  it('v0.2 Phase 2A (IMP-03): resolves section_headings directly, enriches cached disambiguation/citation target section_id at zero HTTP cost, and protects short item pages from missing s1', async () => {
+    const cacheDir = await makeTempDir();
+    const clock = new VirtualClock(1_700_000_000_000);
+    const bookHtml = readFixture('fx-l1-03-bwiki-book-volumes.html');
+    const disambigHtml = readFixture('fx-edge-06-bwiki-disambiguation.html');
+    const shortItemHtml = `<div class="mw-parser-output">
+      <table class="wikitable">
+        <tr><th>类型</th><td>任务道具</td></tr>
+        <tr><th>描述</th><td>这是一段用于验证短页防漏读机制的虚构银匣实装绝笔正文。</td></tr>
+      </table>
+    </div>`;
+
+    const transport = new RecordingMockTransport((req) => {
+      if (
+        req.url ===
+        'https://wiki.biligame.com/ys/%E9%9D%92%E9%93%9C%E6%98%9F%E7%A9%B9%E9%A6%86%E8%97%8F'
+      ) {
+        return { status: 200, headers: {}, body: bookHtml };
+      }
+      if (
+        req.url ===
+        'https://wiki.biligame.com/ys/%E9%9C%9C%E5%A4%9C%E8%AE%B0%E4%BA%8B'
+      ) {
+        return { status: 200, headers: {}, body: disambigHtml };
+      }
+      if (
+        req.url ===
+        'https://wiki.biligame.com/ys/%E8%99%9A%E6%9E%84%E9%93%B6%E5%8C%A3'
+      ) {
+        return {
+          status: 200,
+          headers: {},
+          body: `<script>RLCONF={"wgTitle":"虚构银匣","wgCategories":["任务道具"],"wgRevisionId":1024};</script>${shortItemHtml}`,
+        };
+      }
+      return { status: 404, headers: {}, body: 'Not found' };
+    });
+
+    const service = new LoreService({
+      config: loadRuntimeConfig({
+        IMAGINARY_CODEX_CACHE_DIR: cacheDir,
+        IMAGINARY_CODEX_SOURCES: 'zh',
+      }),
+      transport,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      clock,
+    });
+
+    // 1. Direct read via section_headings (normalizing middle dot ・ -> ·) without outline hop
+    const byHeading = await service.readEntrySections({
+      title: '青铜星穹馆藏',
+      source: 'bwiki',
+      section_headings: ['卷一・霜夜记事'],
+    });
+    expect(validators.read(byHeading)).toBe(true);
+    expect(byHeading.data?.sections).toHaveLength(1);
+    expect(byHeading.data?.sections[0]?.section_id).toBe('s2');
+    expect(byHeading.data?.sections[0]?.provenance).toBe('ingame_text_transcribed');
+    const reqAfterBook = transport.requests.length;
+
+    // 2. Now that 青铜星穹馆藏 is cached, get_entry_outline on disambiguation stub attaches section_id='s2'
+    const disambigOutline = await service.getEntryOutline({
+      title: '霜夜记事',
+      source: 'bwiki',
+    });
+    expect(validators.outline(disambigOutline)).toBe(true);
+    expect(disambigOutline.data?.disambiguation_targets[0]?.target_title).toBe('青铜星穹馆藏');
+    expect(disambigOutline.data?.disambiguation_targets[0]?.section_id).toBe('s2');
+    // Only 1 extra request (for 霜夜记事 itself), zero extra request for 青铜星穹馆藏
+    expect(transport.requests.length).toBe(reqAfterBook + 1);
+
+    // 3. Short item page (`__lead__` < 80 tok, total < 600 tok): auto_expand_short_entry=true includes s1 描述
+    const shortAuto = await service.readEntrySections({
+      title: '虚构银匣',
+      source: 'bwiki',
+      section_ids: ['__lead__'],
+    });
+    expect(validators.read(shortAuto)).toBe(true);
+    expect(shortAuto.data?.sections.map((s) => s.section_id)).toEqual([
+      '__lead__',
+      's1',
+    ]);
+    expect(shortAuto.data?.sections[1]?.provenance).toBe('ingame_text_transcribed');
+    expect(shortAuto.data?.sections[1]?.content).toContain('虚构银匣实装绝笔正文');
+    expect(shortAuto.data?.short_entry_hint).toContain('s1');
+    expect(
+      shortAuto.warnings.some((w) => w.code === 'SHORT_ENTRY_BODY_IN_SUBSECTION'),
+    ).toBe(true);
+
+    // 4. Short item page with auto_expand_short_entry=false returns only __lead__ + hint & warning
+    const shortHintOnly = await service.readEntrySections({
+      title: '虚构银匣',
+      source: 'bwiki',
+      section_ids: ['__lead__'],
+      auto_expand_short_entry: false,
+    });
+    expect(validators.read(shortHintOnly)).toBe(true);
+    expect(shortHintOnly.data?.sections.map((s) => s.section_id)).toEqual(['__lead__']);
+    expect(shortHintOnly.data?.short_entry_hint).toContain('s1');
+    expect(
+      shortHintOnly.warnings.some(
+        (w) => w.code === 'SHORT_ENTRY_BODY_IN_SUBSECTION',
+      ),
+    ).toBe(true);
+
+    // 5. Cached citation target section_id enrichment (Fandom) at zero extra HTTP cost
+    const fandomBookHtml = readFixture('fx-sec-05-fandom-injection-transclude.html');
+    const fandomOverviewHtml = readFixture('fx-mix-02-fandom-editorial-blockquote.html');
+    const fandomTransport = new RecordingMockTransport((req) => {
+      const parsed = new URL(req.url);
+      const pageParam = parsed.searchParams.get('page');
+      if (pageParam === 'Chronicle of the Brass Firmament') {
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            parse: {
+              title: 'Chronicle of the Brass Firmament',
+              revid: 7100,
+              categories: [{ category: 'Books' }],
+              text: fandomBookHtml,
+            },
+          }),
+        };
+      }
+      if (pageParam === 'Silverpine Observer') {
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            parse: {
+              title: 'Silverpine Observer',
+              revid: 7101,
+              categories: [{ category: 'Historical_Characters' }],
+              text: fandomOverviewHtml,
+            },
+          }),
+        };
+      }
+      return { status: 404, headers: {}, body: 'Not found' };
+    });
+    const fandomService = new LoreService({
+      config: loadRuntimeConfig({
+        IMAGINARY_CODEX_CACHE_DIR: cacheDir,
+        IMAGINARY_CODEX_SOURCES: 'en',
+      }),
+      transport: fandomTransport,
+      clock,
+    });
+    // Populate cache for Chronicle of the Brass Firmament (Volume 1 -> s1)
+    await fandomService.getEntryOutline({
+      title: 'Chronicle of the Brass Firmament',
+      source: 'fandom',
+    });
+    const fandomReqsAfterBook = fandomTransport.requests.length;
+    // Read __lead__ of Silverpine Observer which cites Chronicle of the Brass Firmament#Volume_1
+    const citedRead = await fandomService.readEntrySections({
+      title: 'Silverpine Observer',
+      source: 'fandom',
+      section_ids: ['__lead__'],
+      include_citations: true,
+    });
+    expect(validators.read(citedRead)).toBe(true);
+    expect(citedRead.data?.citations[0]?.targets[0]?.target_section).toBe('Volume 1');
+    expect(citedRead.data?.citations[0]?.targets[0]?.section_id).toBe('s1');
+    expect(fandomTransport.requests.length).toBe(fandomReqsAfterBook + 1);
+  });
+
+  it('v0.2 Phase 2A (IMP-01): protects large index outlines (auto-collapses H3, supports filter_keyword & include_h3) and throttles search_lore top_entry_preview to <=8 sections', async () => {
+    const cacheDir = await makeTempDir();
+    const clock = new VirtualClock(1_700_000_000_000);
+
+    // Build a 31-section synthetic region page (lead + 15 H2 + 15 H3)
+    const sectionBlocks: string[] = [];
+    for (let i = 1; i <= 15; i++) {
+      const h3Title = i === 11 ? '沙尔·北境钟塔' : `子地标${i}`;
+      sectionBlocks.push(
+        `<h2><span class="mw-headline" id="区域_${i}">区域 ${i}</span></h2><p>区域 ${i} 简介。</p>` +
+          `<h3><span class="mw-headline" id="${h3Title}">${h3Title}</span></h3><p>${h3Title} 的虚构地理记录。</p>`,
+      );
+    }
+    const bigRegionHtml = `<script>RLCONF={"wgTitle":"虚构地区·地理","wgCategories":["地点"],"wgRevisionId":2048};</script>
+      <div class="mw-parser-output">
+        <p>虚构地区地理总览。</p>
+        ${sectionBlocks.join('\n')}
+      </div>`;
+
+    const transport = new RecordingMockTransport((req) => {
+      if (
+        req.url ===
+        'https://wiki.biligame.com/ys/%E8%99%9A%E6%9E%84%E5%9C%B0%E5%8C%BA%C2%B7%E5%9C%B0%E7%90%86'
+      ) {
+        return { status: 200, headers: {}, body: bigRegionHtml };
+      }
+      return { status: 404, headers: {}, body: 'Not found' };
+    });
+
+    const service = new LoreService({
+      config: loadRuntimeConfig({
+        IMAGINARY_CODEX_CACHE_DIR: cacheDir,
+        IMAGINARY_CODEX_SOURCES: 'zh',
+      }),
+      transport,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      clock,
+    });
+
+    // 1. Default get_entry_outline collapses H3 on >25-section page
+    const collapsed = await service.getEntryOutline({
+      title: '虚构地区·地理',
+      source: 'bwiki',
+    });
+    expect(validators.outline(collapsed)).toBe(true);
+    expect(collapsed.data?.total_sections).toBe(31);
+    expect(collapsed.data?.h3_collapsed).toBe(true);
+    expect(collapsed.data?.entry_type).toBe('location');
+    expect(collapsed.data?.sections.every((s) => s.level !== 3)).toBe(true);
+    expect(collapsed.data?.sections).toHaveLength(16); // __lead__ + 15 H2
+
+    // 2. filter_keyword searches across H2 & H3 even when include_h3 omitted
+    const filtered = await service.getEntryOutline({
+      title: '虚构地区·地理',
+      source: 'bwiki',
+      filter_keyword: '北境钟塔',
+    });
+    expect(validators.outline(filtered)).toBe(true);
+    expect(filtered.data?.h3_collapsed).toBe(false);
+    expect(filtered.data?.sections.map((s) => s.heading)).toEqual([
+      '沙尔·北境钟塔',
+    ]);
+
+    // 3. Explicit include_h3=true returns all 31 sections
+    const full = await service.getEntryOutline({
+      title: '虚构地区·地理',
+      source: 'bwiki',
+      include_h3: true,
+    });
+    expect(validators.outline(full)).toBe(true);
+    expect(full.data?.h3_collapsed).toBe(false);
+    expect(full.data?.sections).toHaveLength(31);
+
+    // 4. search_lore top_entry_preview throttles to <=8 sections with total_sections & sections_truncated
+    const searchRes = await service.searchLore({
+      query: '虚构地区·地理',
+      lang: 'zh',
+    });
+    expect(validators.search(searchRes)).toBe(true);
+    expect(searchRes.data?.top_entry_preview?.total_sections).toBe(31);
+    expect(searchRes.data?.top_entry_preview?.sections_truncated).toBe(true);
+    expect(
+      searchRes.data?.top_entry_preview?.sections.length,
+    ).toBeLessThanOrEqual(8);
+  });
 });
