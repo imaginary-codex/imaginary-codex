@@ -65,8 +65,14 @@ const FANDOM_NOISE_SUBPAGE_PATTERNS: Array<{
     allowIfQueryMatches: /change history/i,
   },
   {
-    pattern: /\((?:Avatar|Meal|Dish|Card|Character Card|Namecard|Furnishing|Dynamic Skin|Shirt|Merchandise)\)$/i,
-    allowIfQueryMatches: /avatar|meal|dish|card|namecard|furnishing|skin|shirt|merch/i,
+    pattern: /\/Storyline(?:\/|$)/i,
+    allowIfQueryMatches: /storyline/i,
+  },
+  {
+    pattern:
+      /\((?:Avatar|Meal|Dish|Card|Character Card|Equipment Card|Event Card|Support Card|Action Card|Monster Card|Namecard|Furnishing|Dynamic Skin|Shirt|Merchandise|Soundtrack|Achievement)\)$/i,
+    allowIfQueryMatches:
+      /avatar|meal|dish|card|namecard|furnishing|skin|shirt|merch|soundtrack|achievement/i,
   },
   {
     pattern: /(?:^|\/)(?:Avatar|Meal|Shirt)(?:\/|$)/i,
@@ -109,6 +115,19 @@ interface FandomBacklinksResponse {
   };
   query?: {
     backlinks?: MediaWikiBacklinkItem[];
+  };
+}
+
+interface FandomBatchCategoriesResponse {
+  error?: MediaWikiApiError;
+  query?: {
+    normalized?: Array<{ from?: string; to?: string }>;
+    redirects?: Array<{ from?: string; to?: string }>;
+    pages?: Array<{
+      title?: string;
+      missing?: boolean;
+      categories?: Array<{ title?: string }>;
+    }>;
   };
 }
 
@@ -598,6 +617,90 @@ export class FandomProvider implements LoreProvider {
       items,
       has_more: Boolean(payload.continue?.blcontinue),
     };
+  }
+
+  /**
+   * Batch-fetches non-hidden MediaWiki categories for up to 50 titles in a single
+   * `/api.php?action=query&prop=categories` request for deterministic `entry_types` filtering.
+   */
+  public async getPageCategories(
+    titles: string[],
+  ): Promise<Map<string, string[]>> {
+    const result = new Map<string, string[]>();
+    const uniqueTitles: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of titles) {
+      const clean = normalizeWikiTitle(raw);
+      if (!clean) {
+        continue;
+      }
+      const key = clean.toLowerCase();
+      if (!seen.has(key) && uniqueTitles.length < 50) {
+        seen.add(key);
+        uniqueTitles.push(clean);
+      }
+    }
+    if (uniqueTitles.length === 0) {
+      return result;
+    }
+
+    try {
+      const payload = await this.requestApiJson<FandomBatchCategoriesResponse>({
+        action: 'query',
+        prop: 'categories',
+        clshow: '!hidden',
+        cllimit: 'max',
+        redirects: 1,
+        titles: uniqueTitles.join('|'),
+      });
+
+      const pages = payload.query?.pages ?? [];
+      const catsByCanonicalLower = new Map<string, string[]>();
+      for (const page of pages) {
+        if (!page.title || page.missing) {
+          continue;
+        }
+        const canonical = normalizeWikiTitle(page.title);
+        const cats = (page.categories ?? [])
+          .map((c) => normalizeWikiTitle((c.title ?? '').replace(/^Category:/i, '')))
+          .filter(Boolean);
+        catsByCanonicalLower.set(canonical.toLowerCase(), cats);
+        result.set(canonical.toLowerCase(), cats);
+      }
+
+      // Map normalized / redirected requested titles back to their resolved categories
+      for (const redir of payload.query?.redirects ?? []) {
+        if (redir.from && redir.to) {
+          const toCats = catsByCanonicalLower.get(
+            normalizeWikiTitle(redir.to).toLowerCase(),
+          );
+          if (toCats) {
+            result.set(normalizeWikiTitle(redir.from).toLowerCase(), toCats);
+          }
+        }
+      }
+      for (const norm of payload.query?.normalized ?? []) {
+        if (norm.from && norm.to) {
+          const toCats = result.get(normalizeWikiTitle(norm.to).toLowerCase());
+          if (toCats) {
+            result.set(normalizeWikiTitle(norm.from).toLowerCase(), toCats);
+          }
+        }
+      }
+    } catch (err) {
+      // Non-fatal: if upstream/mock lacks prop=categories or returns NOT_FOUND/PARSE_ERROR,
+      // gracefully return empty map so callers fall back to heuristic classification.
+      if (
+        err instanceof ProviderError &&
+        (err.code === 'SOURCE_TIMEOUT' ||
+          err.code === 'RATE_LIMITED_COOLDOWN' ||
+          err.code === 'WAF_BLOCKED')
+      ) {
+        return result;
+      }
+    }
+
+    return result;
   }
 
   public async probeHealth(): Promise<ProviderHealthProbe> {

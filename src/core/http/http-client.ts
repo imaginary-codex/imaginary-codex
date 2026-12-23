@@ -102,7 +102,10 @@ export function assertCompliantHeaders(headers: Record<string, string>): void {
   }
 }
 
-function shouldBypassProxy(targetUrl: string, noProxyEnv: string | undefined): boolean {
+export function shouldBypassProxy(
+  targetUrl: string,
+  noProxyEnv: string | undefined,
+): boolean {
   if (!noProxyEnv) {
     return false;
   }
@@ -116,8 +119,21 @@ function shouldBypassProxy(targetUrl: string, noProxyEnv: string | undefined): b
     if (entry === '*') {
       return true;
     }
-    const clean = entry.startsWith('.') ? entry.slice(1) : entry;
-    if (hostname === clean || hostname.endsWith(`.${clean}`)) {
+    let clean = entry;
+    // Strip leading wildcard (`*.example.com`) and leading dot (`.example.com`)
+    if (clean.startsWith('*.')) {
+      clean = clean.slice(2);
+    } else if (clean.startsWith('.')) {
+      clean = clean.slice(1);
+    }
+    // Strip optional `:port` suffix (ignoring bracketed IPv6 literals)
+    if (!clean.startsWith('[')) {
+      const colonIdx = clean.lastIndexOf(':');
+      if (colonIdx > 0 && /^\d+$/.test(clean.slice(colonIdx + 1))) {
+        clean = clean.slice(0, colonIdx);
+      }
+    }
+    if (clean && (hostname === clean || hostname.endsWith(`.${clean}`))) {
       return true;
     }
   }
@@ -155,7 +171,11 @@ export class UndiciHttpTransport implements HttpTransport {
 
     let agent = this.proxyAgents.get(proxyUrl);
     if (!agent) {
-      agent = new ProxyAgent(proxyUrl);
+      agent = new ProxyAgent({
+        uri: proxyUrl,
+        keepAliveTimeout: 4_000,
+        keepAliveMaxTimeout: 4_000,
+      });
       this.proxyAgents.set(proxyUrl, agent);
     }
     return agent;

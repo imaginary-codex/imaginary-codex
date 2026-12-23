@@ -29,10 +29,10 @@ export const SHORT_ENTRY_TOTAL_MAX_TOKENS = 600;
 
 const KEYWORD_CONTEXT_RADIUS_LINES = 3;
 const MAX_SINGLE_LINE_CHARS_FOR_WINDOW = 420;
-const ENVELOPE_OVERHEAD_RESERVE_BYTES = 700;
+const ENVELOPE_OVERHEAD_RESERVE_BYTES = 420;
 
 const SHORT_ENTRY_NON_BODY_HEADING_PATTERN =
-  /^(?:gallery|other languages|references|navigation|external links?|video guides?|soundtracks?|change history|see also|trivia|notes?|画廊|图集|多语言|其他语言|参考资料|参考文献|参考|导航|实装记录|更新记录|版本记录|相关词条|注记|注释|彩蛋|杂谈|花絮|琐事|琐闻|备注)$/i;
+  /^(?:gallery|other languages|references|navigation|external links?|video guides?|soundtracks?|change history|see also|trivia|notes?|how to obtain|obtain|availability|画廊|图集|多语言|其他语言|参考资料|参考文献|参考|导航|实装记录|更新记录|版本记录|相关词条|注记|注释|彩蛋|杂谈|花絮|琐事|琐闻|备注|获取|获取方式|获取途径|基本信息|基础信息|属性|详细面板|突破材料|推荐角色|目录)$/i;
 
 interface CursorPayload {
   v: 1;
@@ -181,11 +181,14 @@ function splitLongLineForWindow(line: string): string[] {
     return [line];
   }
 
+  // Split after Chinese sentence punctuation without requiring spaces, and after ASCII `.!?` with whitespace
+  // so decimal version numbers (e.g. `3.2`) are never split mid-token.
   const sentenceParts = line
-    .split(/(?<=[。！？.!?;；])\s+/)
+    .split(/(?<=[。！？；])\s*|(?<=[.!?])\s+/)
     .map((p) => p.trim())
     .filter(Boolean);
 
+  const OVERLAP_CHARS = 24;
   const chunks: string[] = [];
   for (const part of sentenceParts.length > 1 ? sentenceParts : [line]) {
     if (part.length <= MAX_SINGLE_LINE_CHARS_FOR_WINDOW) {
@@ -196,7 +199,10 @@ function splitLongLineForWindow(line: string): string[] {
     while (offset < part.length) {
       const end = Math.min(part.length, offset + MAX_SINGLE_LINE_CHARS_FOR_WINDOW);
       chunks.push(part.slice(offset, end).trim());
-      offset = end;
+      if (end >= part.length) {
+        break;
+      }
+      offset = Math.max(offset + 1, end - OVERLAP_CHARS);
     }
   }
   return chunks.filter(Boolean);
@@ -621,6 +627,10 @@ export function readParsedEntrySections(
   const warnings: WarningItem[] = [];
 
   const returnedSections: SectionContentItem[] = [];
+  // Tracks cursor coordinates for each emitted section/window so final byte-guard drops
+  // can still emit an exact resumption `next_cursor` instead of silently losing sections.
+  const returnedSectionCursors: Array<{ si: number; bo: number }> = [];
+  let requestedSectionIdsForCursor: string[] | undefined = effectiveSectionIds;
   let estimatedReturned = 0;
   let truncated = false;
   let truncatedByBytes = false;
@@ -631,6 +641,7 @@ export function readParsedEntrySections(
   let shortEntryHint: string | null = null;
 
   // Approximate remaining byte budget available for section content while building chunks
+  // (exclude trimmable `change_history` here so section body gets priority; final guard trims change_history first).
   const basePayloadOverhead =
     ENVELOPE_OVERHEAD_RESERVE_BYTES +
     Buffer.byteLength(
@@ -641,13 +652,12 @@ export function readParsedEntrySections(
         url: page.url,
         attribution: page.attribution,
         cross_lang_titles: page.cross_lang_titles,
-        change_history: includeChangeHistory ? page.change_history : [],
         cache_info: cacheInfo,
       }),
       'utf8',
     ) +
-    450;
-  const contentByteBudget = Math.max(800, maxBytes - basePayloadOverhead);
+    280;
+  const contentByteBudget = Math.max(400, maxBytes - basePayloadOverhead);
   let accumulatedContentBytes = 0;
 
   const projectLinks = (sec: ParsedSection) =>
@@ -770,6 +780,7 @@ export function readParsedEntrySections(
           citation_ids: win.section.citation_ids,
           internal_links: projectLinks(win.section),
         });
+        returnedSectionCursors.push({ si: 0, bo: i });
         estimatedReturned += finalTokens;
         accumulatedContentBytes +=
           Buffer.byteLength(JSON.stringify(finalContent), 'utf8') + 260;
@@ -820,6 +831,7 @@ export function readParsedEntrySections(
 
     const { sections: targetSections, expandedSubsections } =
       resolveTargetSections(page, requestedIds);
+    requestedSectionIdsForCursor = requestedIds;
 
     if (targetSections.length === 0) {
       throw new SectionReaderInputError(
@@ -860,6 +872,7 @@ export function readParsedEntrySections(
             citation_ids: sec.citation_ids,
             internal_links: projectLinks(sec),
           });
+          returnedSectionCursors.push({ si: sIdx, bo: 0 });
           accumulatedContentBytes += 240;
         }
         continue;
@@ -936,6 +949,7 @@ export function readParsedEntrySections(
           citation_ids: sec.citation_ids,
           internal_links: projectLinks(sec),
         });
+        returnedSectionCursors.push({ si: sIdx, bo: firstBlockIdx });
         estimatedReturned += actualTokens;
         accumulatedContentBytes += sectionBytes;
       }
@@ -977,7 +991,7 @@ export function readParsedEntrySections(
     ? collectReferencedCitations(page, returnedSections)
     : [];
 
-  const changeHistory = includeChangeHistory ? page.change_history : [];
+  let changeHistory = includeChangeHistory ? [...page.change_history] : [];
 
   if (
     returnedSections.some(
@@ -1041,6 +1055,14 @@ export function readParsedEntrySections(
       citations = citations.slice(0, citations.length - 1);
     }
 
+    // 1b. Trim trailing change_history entries before dropping or emptying sections
+    while (
+      changeHistory.length > 0 &&
+      estimateDataBytesWithEnvelopeReserve(buildData(0)) > maxBytes
+    ) {
+      changeHistory = changeHistory.slice(0, changeHistory.length - 1);
+    }
+
     // 2. If internal_links were explicitly requested and still over budget, trim trailing links
     if (
       includeInternalLinks &&
@@ -1059,17 +1081,39 @@ export function readParsedEntrySections(
     }
 
     // 3. If still over budget, drop trailing sections (keeping at least 1 section)
+    // and update `has_more` / `next_cursor` so dropped sections are never silently lost.
+    let earliestDroppedCursor: { si: number; bo: number } | null = null;
     while (
       returnedSections.length > 1 &&
       estimateDataBytesWithEnvelopeReserve(buildData(0)) > maxBytes
     ) {
       const removed = returnedSections.pop();
+      const droppedPos = returnedSectionCursors.pop();
+      if (droppedPos) {
+        earliestDroppedCursor = droppedPos;
+      }
       if (removed) {
         estimatedReturned = Math.max(0, estimatedReturned - removed.estimated_tokens);
       }
       if (includeCitations && citations.length > 0) {
         citations = collectReferencedCitations(page, returnedSections);
       }
+    }
+
+    if (earliestDroppedCursor) {
+      hasMore = true;
+      nextCursor = encodeCursor({
+        v: 1,
+        e: page.entry_id,
+        r: page.revision_id,
+        m: windowMode,
+        ...(requestedSectionIdsForCursor
+          ? { s: requestedSectionIdsForCursor }
+          : {}),
+        ...(effectiveKeyword ? { k: effectiveKeyword } : {}),
+        si: earliestDroppedCursor.si,
+        bo: earliestDroppedCursor.bo,
+      });
     }
 
     // 4. If single remaining section still exceeds maxBytes, slice its content cleanly
@@ -1084,7 +1128,7 @@ export function readParsedEntrySections(
         JSON.stringify(only.content),
         'utf8',
       );
-      const targetContentBytes = Math.max(200, currentContentBytes - excess - 64);
+      const targetContentBytes = Math.max(0, currentContentBytes - excess - 64);
       only.content = sliceTextToByteBudget(only.content, targetContentBytes);
       only.estimated_tokens = estimateTokens(only.content);
       only.truncated = true;

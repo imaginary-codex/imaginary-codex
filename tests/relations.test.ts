@@ -770,7 +770,7 @@ describe('v0.2 Phase 3: find_lore_relations (IMP-04 + U6, zero aliases.yaml reli
     expect(fandomDegraded.data?.relations[0]?.title).toBe('黄铜观星笔记');
   });
 
-  it('intersects entity and co_entity pools on BWIKI-only (lang="zh") within <=2 API calls', async () => {
+  it('runs combined BWIKI full-text co-occurrence search on lang="zh" in 1 API call', async () => {
     const cacheDir = await makeTempDir();
     const clock = new VirtualClock(1_700_000_000_000);
 
@@ -778,29 +778,16 @@ describe('v0.2 Phase 3: find_lore_relations (IMP-04 + U6, zero aliases.yaml reli
       const parsed = new URL(req.url);
       if (parsed.pathname === '/ys/api.php' && parsed.searchParams.get('list') === 'search') {
         const q = parsed.searchParams.get('srsearch') ?? '';
-        if (q === '虚构古籍') {
+        if (q === '虚构古籍 虚构执政') {
           return {
             status: 200,
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
               query: {
                 search: [
-                  { title: '虚构任务甲', snippet: '世界任务中讨论了虚构古籍。' },
-                  { title: '虚构独有条目', snippet: '仅提及虚构古籍。' },
-                ],
-              },
-            }),
-          };
-        }
-        if (q === '虚构执政') {
-          return {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              query: {
-                search: [
-                  { title: '虚构任务甲', snippet: '世界任务中同时提到虚构执政。' },
-                  { title: '虚构执政独有条目', snippet: '仅提及虚构执政。' },
+                  { title: '虚构任务甲', snippet: '世界任务中同时提到虚构古籍与虚构执政。' },
+                  { title: '虚构古籍', snippet: '自身条目应被排除。' },
+                  { title: '虚构执政', snippet: '自身条目应被排除。' },
                 ],
               },
             }),
@@ -827,7 +814,7 @@ describe('v0.2 Phase 3: find_lore_relations (IMP-04 + U6, zero aliases.yaml reli
     });
 
     expect(validateRelations(res)).toBe(true);
-    expect(countBwikiApiRequests(transport.requests)).toBe(2);
+    expect(countBwikiApiRequests(transport.requests)).toBe(1);
     expect(res.data?.co_occurrence_summary?.checked_sources).toEqual(['bwiki']);
     expect(res.data?.co_occurrence_summary?.matched_count).toBe(1);
     expect(res.data?.co_occurrence_summary?.high_confidence_titles).toEqual([
@@ -951,5 +938,234 @@ describe('v0.2 Phase 3: find_lore_relations (IMP-04 + U6, zero aliases.yaml reli
     expect(res.data?.bilingual_anchor?.zh).toBe('虚构向导');
     // BWIKI returned 567, so ONLY `fandom` is reported in `checked_sources`
     expect(res.data?.co_occurrence_summary?.checked_sources).toEqual(['fandom']);
+  });
+
+  it('Audit B-1/B-3/H-5 regression: excludes self-pages & /Storyline from coHits, classifies books via batch prop=categories, resolves English redirects, preserves search rank, and honors section_hint over parent container', async () => {
+    const cacheDir = await makeTempDir();
+    const clock = new VirtualClock(1_700_000_000_000);
+    const bwikiQueries: string[] = [];
+
+    const transport = new RecordingMockTransport((req) => {
+      const parsed = new URL(req.url);
+      if (parsed.hostname === 'genshin-impact.fandom.com') {
+        const list = parsed.searchParams.get('list');
+        const action = parsed.searchParams.get('action');
+        const prop = parsed.searchParams.get('prop');
+
+        if (list === 'search') {
+          const q = parsed.searchParams.get('srsearch') ?? '';
+          if (q === 'MoraxAlias') {
+            return {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                query: {
+                  search: [
+                    { title: 'GoldLord/Storyline', snippet: 'Storyline subpage' },
+                    { title: 'GoldLord', snippet: 'Main character article' },
+                    { title: 'Stone Contract', snippet: 'Mentions MoraxAlias.' },
+                  ],
+                },
+              }),
+            };
+          }
+          if (q === 'GoldLord') {
+            return {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                query: {
+                  search: [
+                    { title: 'Stone Contract', snippet: 'Signed by GoldLord.' },
+                  ],
+                },
+              }),
+            };
+          }
+          if (q === 'Chronos' || q === 'Primordial') {
+            return {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                query: {
+                  search: [{ title: q, snippet: `Article for ${q}` }],
+                },
+              }),
+            };
+          }
+          if (q.includes('Chronos') && q.includes('Primordial')) {
+            return {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                query: {
+                  search: [
+                    { title: 'Chronos', snippet: 'Self page mentioning Primordial.' },
+                    { title: 'Primordial', snippet: 'Self page mentioning Chronos.' },
+                    { title: 'Chronos/Storyline', snippet: 'Noise storyline subpage.' },
+                    {
+                      title: 'Before Sun and Dusk',
+                      snippet: 'In-game excerpt mentioning Chronos and Primordial without any metadata word.',
+                    },
+                    {
+                      title: 'Ancient Readable Shard',
+                      snippet: 'Mentions Chronos and Primordial.',
+                    },
+                  ],
+                },
+              }),
+            };
+          }
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ query: { search: [] } }),
+          };
+        }
+
+        if (action === 'parse') {
+          const page = parsed.searchParams.get('page');
+          if (page === 'MoraxAlias' || page === 'GoldLord') {
+            return {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                parse: {
+                  title: 'GoldLord',
+                  revid: 5001,
+                  categories: [{ category: 'Characters' }],
+                  text: buildFandomPageWithOtherLanguages('GoldLord', '岩王帝君'),
+                },
+              }),
+            };
+          }
+          if (page === 'Chronos' || page === 'Primordial') {
+            return {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                parse: {
+                  title: page,
+                  revid: 5002,
+                  categories: [{ category: 'Lore' }],
+                  text: buildFandomPageWithOtherLanguages(
+                    page,
+                    page === 'Chronos' ? '时神' : '原初',
+                  ),
+                },
+              }),
+            };
+          }
+        }
+
+        if (list === 'backlinks') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              query: {
+                backlinks: [{ pageid: 1, ns: 0, title: 'Stone Contract' }],
+              },
+            }),
+          };
+        }
+
+        if (prop === 'categories') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              query: {
+                pages: [
+                  {
+                    title: 'Before Sun and Dusk',
+                    categories: [{ title: 'Category:Books' }],
+                  },
+                  {
+                    title: 'Ancient Readable Shard',
+                    categories: [{ title: 'Category:Quest Items' }],
+                  },
+                ],
+              },
+            }),
+          };
+        }
+      }
+
+      if (parsed.hostname === 'wiki.biligame.com' && parsed.pathname === '/ys/api.php') {
+        const q =
+          parsed.searchParams.get('srsearch') ??
+          parsed.searchParams.get('bltitle') ??
+          '';
+        bwikiQueries.push(q);
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            query: {
+              search: [{ title: '雪山石碑', snippet: '提及沙尔·北境钟塔。' }],
+            },
+          }),
+        };
+      }
+
+      return { status: 404, headers: {}, body: 'Not found' };
+    });
+
+    const service = new LoreService({
+      config: loadRuntimeConfig({
+        IMAGINARY_CODEX_CACHE_DIR: cacheDir,
+        IMAGINARY_CODEX_SOURCES: 'both',
+      }),
+      transport,
+      aliasRegistry: AliasRegistry.fromEntries([
+        {
+          canonical_zh: '北境·地理',
+          canonical_en: 'Northspire',
+          section_hint: '沙尔·北境钟塔',
+          variants: ['沙尔·北境钟塔'],
+        },
+      ]),
+      clock,
+    });
+
+    // 1. B-1 & B-3: Fandom co_entity excludes self pages & /Storyline and classifies `Before Sun and Dusk` as `book` via batch categories
+    const bookCoRes = await service.findLoreRelations({
+      entity: 'Chronos',
+      co_entity: 'Primordial',
+      lang: 'en',
+      entry_types: ['book'],
+    });
+    expect(validateRelations(bookCoRes)).toBe(true);
+    expect(bookCoRes.data?.co_occurrence_summary?.matched_count).toBe(1);
+    expect(bookCoRes.data?.relations.map((r) => r.title)).toEqual([
+      'Before Sun and Dusk',
+    ]);
+    expect(bookCoRes.data?.relations[0]?.entry_type).toBe('book');
+    expect(bookCoRes.data?.relations.map((r) => r.title)).not.toContain('Chronos');
+    expect(bookCoRes.data?.relations.map((r) => r.title)).not.toContain('Primordial');
+    expect(bookCoRes.data?.relations.map((r) => r.title)).not.toContain(
+      'Chronos/Storyline',
+    );
+
+    // 2. H-5: English redirect alias `MoraxAlias` -> `GoldLord` locks anchor & runs backlinks intersection
+    const redirRes = await service.findLoreRelations({
+      entity: 'MoraxAlias',
+      lang: 'en',
+    });
+    expect(validateRelations(redirRes)).toBe(true);
+    expect(redirRes.data?.bilingual_anchor?.en).toBe('GoldLord');
+    expect(redirRes.data?.bilingual_anchor?.zh).toBe('岩王帝君');
+    expect(redirRes.data?.strategy_used).toContain('fandom_other_languages_anchor');
+    expect(redirRes.data?.strategy_used).toContain('fandom_backlinks_intersection');
+    expect(redirRes.data?.relations.map((r) => r.title)).toEqual(['Stone Contract']);
+
+    // 3. B-3: Alias with `section_hint` queries `沙尔·北境钟塔`, NOT generic parent container `北境·地理`
+    const sectionHintRel = await service.findLoreRelations({
+      entity: '沙尔·北境钟塔',
+      lang: 'zh',
+    });
+    expect(validateRelations(sectionHintRel)).toBe(true);
+    expect(bwikiQueries).toEqual(['沙尔·北境钟塔']);
   });
 });

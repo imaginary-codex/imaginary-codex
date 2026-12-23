@@ -14,9 +14,11 @@ import {
   FandomProvider,
   generateChineseMorphVariants,
   HttpTimeoutError,
+  inferCandidateEntryType,
   isFandomNoiseTitle,
   loadRuntimeConfig,
   LoreSearchEngine,
+  normalizeLookupKey,
   ProviderError,
   SessionCircuitBreaker,
   VirtualClock,
@@ -1286,5 +1288,219 @@ describe('Phase 2B: LoreSearchEngine 5-tier priority pipeline & cross-language a
     ).toBe(true);
     expect(hintRes.data?.top_entry_preview?.sections_truncated).toBe(true);
     expect(validateSearchOutput(hintRes)).toBe(true);
+  });
+
+  it('Audit B-1/B-2/H-6 regression: strips embedded Chinese quotes, avoids suffix mutilation, protects alias anchor from Tier 3 hijack, runs first-hit 567 CDN fallback, and uses Fandom batch categories for entry_types', async () => {
+    // 1. H-6: Embedded paired Chinese book quotes leave zero dangling brackets
+    expect(normalizeLookupKey('《日月前事》隐喻')).toBe('日月前事 隐喻');
+    expect(analyzeQueryForCoreEntity('《日月前事》隐喻')).toEqual({
+      coreEntity: '日月前事',
+      droppedTerms: ['隐喻'],
+    });
+    expect(analyzeQueryForCoreEntity('《日月前事》 隐喻')).toEqual({
+      coreEntity: '日月前事',
+      droppedTerms: ['隐喻'],
+    });
+
+    // 2. H-6: Concept suffixes (`原文`, `词条`, `是谁`, `介绍`, `时间线`) are cleanly stripped and never prefix-trimmed
+    expect(buildChinesePrefixTrim('日月前事原文')).toBeNull();
+    expect(buildChinesePrefixTrim('温迪词条')).toBeNull();
+    expect(analyzeQueryForCoreEntity('日月前事原文')).toEqual({
+      coreEntity: '日月前事',
+      droppedTerms: ['原文'],
+    });
+    expect(analyzeQueryForCoreEntity('派蒙是谁')).toEqual({
+      coreEntity: '派蒙',
+      droppedTerms: ['是谁'],
+    });
+    expect(analyzeQueryForCoreEntity('法涅斯介绍')).toEqual({
+      coreEntity: '法涅斯',
+      droppedTerms: ['介绍'],
+    });
+    expect(analyzeQueryForCoreEntity('坎瑞亚时间线')).toEqual({
+      coreEntity: '坎瑞亚',
+      droppedTerms: ['时间线'],
+    });
+
+    // 3. B-1: Playable character intros mentioning weapon classes are `character`, not `weapon`; bows are `weapon`
+    expect(
+      inferCandidateEntryType(
+        '钟离',
+        '钟离是《原神》中登场的一名岩元素长柄武器角色。',
+      ),
+    ).toBe('character');
+    expect(
+      inferCandidateEntryType(
+        'Zhongli',
+        'Zhongli is a playable Geo character who uses a polearm.',
+      ),
+    ).toBe('character');
+    expect(inferCandidateEntryType('阿莫斯之弓', '')).toBe('weapon');
+    expect(inferCandidateEntryType("Amos' Bow", '')).toBe('weapon');
+
+    // 4. B-2: Confirmed alias_registry anchor for a non-standalone BWIKI concept is NOT clobbered by Tier 3 Fandom Top-1
+    const clock = new VirtualClock(900_000);
+    const circuit = new SessionCircuitBreaker({ clock });
+    const bwikiApiQueries: string[] = [];
+
+    const transport = new MockTransport((req) => {
+      const parsed = new URL(req.url);
+      if (parsed.hostname === 'genshin-impact.fandom.com') {
+        if (parsed.searchParams.get('list') === 'search') {
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: 'Orthant of Persona',
+                  snippet: 'Mentions the Seal of Chymical Marriage.',
+                },
+              ],
+            },
+          });
+        }
+        if (parsed.searchParams.get('action') === 'parse') {
+          return jsonResponse({
+            parse: {
+              title: 'Orthant of Persona',
+              revid: 777,
+              categories: [{ category: 'Quests' }],
+              text: '<div class="mw-parser-output"><h2><span id="Other_Languages">Other Languages</span></h2><table><tr><td>Chinese (Simplified)</td><td><span lang="zh-Hans">人格之象限</span></td></tr></table></div>',
+            },
+          });
+        }
+      }
+      if (parsed.hostname === 'wiki.biligame.com' && parsed.pathname === '/ys/api.php') {
+        const q = parsed.searchParams.get('srsearch') ?? '';
+        bwikiApiQueries.push(q);
+        if (q === '密合之约印') {
+          return jsonResponse({
+            query: {
+              search: [
+                { title: '藻海的寻踪', snippet: '提及密合之约印。' },
+              ],
+            },
+          });
+        }
+        return jsonResponse({ query: { search: [] } });
+      }
+      return htmlResponse('Not found', 404);
+    });
+
+    const http = new CompliantHttpClient({ transport });
+    const engine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      circuitBreaker: circuit,
+      aliasRegistry: AliasRegistry.fromEntries([
+        {
+          canonical_zh: '密合之约印',
+          canonical_en: 'Seal of Chymical Marriage',
+        },
+      ]),
+      configuredSources: 'both',
+      clock,
+    });
+
+    const aliasRes = await engine.search({
+      query: '密合之约印',
+      lang: 'both',
+      include_top_outline: false,
+    });
+    expect(aliasRes.data?.bilingual_anchor?.zh).toBe('密合之约印');
+    expect(aliasRes.data?.bilingual_anchor?.en).toBe('Seal of Chymical Marriage');
+    expect(aliasRes.data?.bilingual_anchor?.source).toBe('alias_registry');
+    expect(bwikiApiQueries).toEqual(['密合之约印']);
+    expect(validateSearchOutput(aliasRes)).toBe(true);
+
+    // 5. B-1: Fandom batch `prop=categories` classifies a real book without "book" keyword in title/snippet
+    const catTransport = new MockTransport((req) => {
+      const parsed = new URL(req.url);
+      if (parsed.hostname === 'genshin-impact.fandom.com') {
+        if (parsed.searchParams.get('list') === 'search') {
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: 'Dawn and Dusk',
+                  snippet: 'In the beginning, the heavens and seas were parted.',
+                },
+                {
+                  title: 'Broken Relic',
+                  snippet: 'An ancient shard left in the ruins.',
+                },
+              ],
+            },
+          });
+        }
+        if (parsed.searchParams.get('prop') === 'categories') {
+          return jsonResponse({
+            query: {
+              pages: [
+                {
+                  title: 'Dawn and Dusk',
+                  categories: [{ title: 'Category:Enkanomiya Books' }],
+                },
+                {
+                  title: 'Broken Relic',
+                  categories: [{ title: 'Category:Quest Items' }],
+                },
+              ],
+            },
+          });
+        }
+      }
+      return htmlResponse('Not found', 404);
+    });
+    const catHttp = new CompliantHttpClient({ transport: catTransport });
+    const catCircuit = new SessionCircuitBreaker({ clock });
+    const catEngine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: catHttp, circuitBreaker: catCircuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: catHttp, circuitBreaker: catCircuit, clock }),
+      circuitBreaker: catCircuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'en',
+      clock,
+    });
+    const bookSearchRes = await catEngine.search({
+      query: 'Dawn and Dusk',
+      lang: 'en',
+      entry_types: ['book'],
+      include_top_outline: false,
+    });
+    expect(bookSearchRes.data?.results.map((r) => r.title)).toEqual(['Dawn and Dusk']);
+    expect(validateSearchOutput(bookSearchRes)).toBe(true);
+
+    // 6. H-6: Triggering first-hit BWIKI 567 immediately runs CDN fallback instead of returning empty results
+    const first567Circuit = new SessionCircuitBreaker({ clock });
+    const cdnPageHtml =
+      '<script>RLCONF={"wgTitle":"雾钟","wgCategories":["地点"],"wgRevisionId":601};</script><div class="mw-parser-output"><p>雾钟词条简介。</p></div>';
+    const first567Transport = new MockTransport((req) => {
+      if (req.url.includes('/ys/api.php')) {
+        return htmlResponse('Rate limited', 567);
+      }
+      if (req.url.endsWith(`/ys/${encodeURIComponent('雾钟')}`)) {
+        return htmlResponse(cdnPageHtml, 200);
+      }
+      return htmlResponse('Not found', 404);
+    });
+    const first567Http = new CompliantHttpClient({ transport: first567Transport });
+    const first567Engine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: first567Http, circuitBreaker: first567Circuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: first567Http, circuitBreaker: first567Circuit, clock }),
+      circuitBreaker: first567Circuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'zh',
+      clock,
+    });
+    const first567Res = await first567Engine.search({
+      query: '雾钟 银松',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(first567Res.error).toBeNull();
+    expect(first567Res.degraded).toBe(true);
+    expect(first567Res.warnings.some((w) => w.code === 'BWIKI_API_COOLDOWN_ACTIVE')).toBe(true);
+    expect(first567Res.data?.results.map((r) => r.title)).toEqual(['雾钟']);
+    expect(validateSearchOutput(first567Res)).toBe(true);
   });
 });

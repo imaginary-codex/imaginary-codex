@@ -5,6 +5,7 @@ import {
   type EntryType,
   type GetEntryOutlineData,
   type SectionOutlineItem,
+  type SourceSite,
   type WarningItem,
 } from '../contracts/v1.js';
 import type { ProviderRawPage } from '../../providers/types.js';
@@ -261,11 +262,103 @@ export function parseWikiPage(rawPage: ProviderRawPage): ParsedPage {
 
 export const LARGE_OUTLINE_SECTION_THRESHOLD = 25;
 export const LARGE_OUTLINE_TOKEN_THRESHOLD = 10_000;
+export const DEFAULT_OUTLINE_MAX_BYTES = 16_384;
 
 export interface OutlineProjectionOptions {
   includeCrossLang?: boolean;
   filterKeyword?: string;
   includeH3?: boolean;
+  maxBytes?: number;
+}
+
+/**
+ * Deterministic `EntryType` classifier from raw MediaWiki categories + title.
+ * Reusable across full parsed pages and lightweight batch `prop=categories` lookups.
+ */
+export function inferEntryTypeFromCategories(
+  title: string,
+  categories: string[],
+  sourceSite: SourceSite,
+): EntryType {
+  const cleanCats = categories.map((c) => c.trim()).filter(Boolean);
+  if (cleanCats.length === 0) {
+    if (/[·・]地理$/.test(title)) {
+      return 'location';
+    }
+    return 'other';
+  }
+
+  // Check primary lore carriers deterministically from categories
+  const isBook = cleanCats.some((c) =>
+    sourceSite === 'fandom'
+      ? /^(?:books?|book collections?|readables?|.* books?)$/i.test(c) &&
+        !/^(?:list of|character|weapon|artifact)/i.test(c)
+      : /^(?:书籍|阅读物|书卷|藏书|图书|.*书籍)$/.test(c),
+  );
+  if (isBook) {
+    return 'book';
+  }
+
+  const isQuest = cleanCats.some((c) =>
+    sourceSite === 'fandom'
+      ? /^(?:quests|archon quests|story quests|world quests|hangout events|event quests|.* quests)$/i.test(
+          c,
+        )
+      : /^(?:任务|魔神任务|传说任务|世界任务|邀约事件|活动任务|剧情任务|.*任务)$/.test(c),
+  );
+  if (isQuest) {
+    return 'quest';
+  }
+
+  const isWeapon = cleanCats.some((c) =>
+    sourceSite === 'fandom'
+      ? /^(?:weapons|swords|claymores|polearms|bows|catalysts)$/i.test(c)
+      : /^(?:武器|武器图鉴|单手剑|双手剑|长柄武器|弓|法器)$/.test(c),
+  );
+  if (isWeapon) {
+    return 'weapon';
+  }
+
+  const isArtifact = cleanCats.some((c) =>
+    sourceSite === 'fandom'
+      ? /^(?:artifacts|artifact sets)$/i.test(c)
+      : /^(?:圣遗物|圣遗物套装)$/.test(c),
+  );
+  if (isArtifact) {
+    return 'artifact';
+  }
+
+  const isItem = cleanCats.some((c) =>
+    sourceSite === 'fandom'
+      ? /^(?:quest items|items|gadgets|furnishings|key items|readable items?)$/i.test(
+          c,
+        )
+      : /^(?:任务道具|任务物品|道具|小道具|贵重道具|摆设)$/.test(c),
+  );
+  if (isItem) {
+    return 'item';
+  }
+
+  const isLocation =
+    cleanCats.some((c) =>
+      /^(?:locations?|regions?|areas?|subareas?|nations?|domains?|地点|地区|区域|地理|国家|秘境)$/i.test(
+        c,
+      ),
+    ) || /[·・]地理$/.test(title);
+  if (isLocation) {
+    return 'location';
+  }
+
+  const isCharacter = cleanCats.some((c) =>
+    /^(?:characters?|playable characters?|npcs?|historical characters?|gods?|archons?|角色|人物|NPC|神明|未实装)$/i.test(
+      c,
+    ),
+  );
+  if (isCharacter) {
+    return 'character';
+  }
+
+  return 'other';
 }
 
 /**
@@ -283,27 +376,11 @@ export function inferEntryType(page: ParsedPage): EntryType {
       break;
   }
 
-  const cats = page.categories;
-  const isLocation =
-    cats.some((c) =>
-      /^(?:locations?|regions?|areas?|subareas?|nations?|domains?|地点|地区|区域|地理|国家|秘境)$/i.test(
-        c.trim(),
-      ),
-    ) || /[·・]地理$/.test(page.canonical_title);
-  if (isLocation) {
-    return 'location';
-  }
-
-  const isCharacter = cats.some((c) =>
-    /^(?:characters?|playable characters?|npcs?|historical characters?|gods?|archons?|角色|人物|NPC|神明|未实装)$/i.test(
-      c.trim(),
-    ),
+  return inferEntryTypeFromCategories(
+    page.canonical_title,
+    page.categories,
+    page.source_site,
   );
-  if (isCharacter) {
-    return 'character';
-  }
-
-  return 'other';
 }
 
 function matchesOutlineFilter(
@@ -376,7 +453,7 @@ export function toOutlineData(
     has_dialogue_branches: s.has_dialogue_branches,
   }));
 
-  return {
+  const outlineData: GetEntryOutlineData = {
     entry_id: page.entry_id,
     source_site: page.source_site,
     language: page.language,
@@ -401,4 +478,26 @@ export function toOutlineData(
     entry_type: inferEntryType(page),
     cache_info: cacheInfo,
   };
+
+  // Enforce a safe outline byte guard (default 16 KB) so giant H2-heavy index pages
+  // like `北陆图书馆` (80+ H2 sections) stay comfortably under strict 20 KB host thresholds.
+  const outlineMaxBytes = options.maxBytes ?? DEFAULT_OUTLINE_MAX_BYTES;
+  const OUTLINE_ENVELOPE_RESERVE = 700;
+  const measureOutline = () =>
+    Buffer.byteLength(JSON.stringify(outlineData), 'utf8') +
+    OUTLINE_ENVELOPE_RESERVE;
+
+  if (measureOutline() > outlineMaxBytes) {
+    if (outlineData.lead_summary.length > 400) {
+      outlineData.lead_summary = truncateSummary(outlineData.lead_summary, 400);
+    }
+    if (outlineData.disambiguation_targets.length > 20 && measureOutline() > outlineMaxBytes) {
+      outlineData.disambiguation_targets = outlineData.disambiguation_targets.slice(0, 20);
+    }
+    while (outlineData.sections.length > 1 && measureOutline() > outlineMaxBytes) {
+      outlineData.sections.pop();
+    }
+  }
+
+  return outlineData;
 }

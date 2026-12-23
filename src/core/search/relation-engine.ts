@@ -22,7 +22,10 @@ import {
 } from '../http/bwiki-whitelist.js';
 import type { SessionCircuitBreaker } from '../http/circuit-breaker.js';
 import { type Clock, systemClock } from '../http/clock.js';
-import { parseWikiPage } from '../parser/page-parser.js';
+import {
+  inferEntryTypeFromCategories,
+  parseWikiPage,
+} from '../parser/page-parser.js';
 import {
   normalizeMiddleDot,
   normalizeWikiTitle,
@@ -46,6 +49,7 @@ import {
 import {
   analyzeQueryForCoreEntity,
   buildChinesePrefixTrim,
+  filterRelevantPrefixTrimCandidates,
   inferCandidateEntryType,
 } from './search-engine.js';
 
@@ -586,76 +590,104 @@ export class LoreRelationEngine {
           pushAnchorCand(
             cleanCandidates.find((c) => isSameTitle(c.title, initialFandomQuery)),
           );
-          // 2. Root-level pages (no `/`), preferring concise titles
-          const rootCandidates = cleanCandidates
-            .filter((c) => !c.title.includes('/'))
-            .sort((a, b) => a.title.length - b.title.length);
+          // 2. Root-level pages (no `/`), strictly preserving native Fandom search relevance order
+          const rootCandidates = cleanCandidates.filter(
+            (c) => !c.title.includes('/'),
+          );
           for (const rc of rootCandidates.slice(0, 2)) {
             pushAnchorCand(rc);
           }
           // 3. Fallback to top clean candidate if all candidates were subpages
           pushAnchorCand(cleanCandidates[0]);
 
-          for (const anchorCandidate of anchorCandidates.slice(0, 2)) {
-            if (fandomFailed) {
-              break;
-            }
-            try {
-              const parsed = await this.fetchAndParse(
-                'fandom',
-                anchorCandidate.title,
-              );
-              if (parsed) {
-                const zhs = parsed.cross_lang_titles?.zh ?? null;
-                const enTitle = parsed.canonical_title;
-                const entityIsCjk = hasCjk(normalizedEntity);
+          const entityIsCjk = hasCjk(normalizedEntity);
+          const entityHasSpaces = /\s/.test(normalizedEntity);
 
-                const zhsMatchesQuery =
-                  Boolean(zhs) &&
-                  (normalizeLoose(zhs!) === normalizeLoose(normalizedEntity) ||
-                    normalizeLoose(zhs!).includes(
-                      normalizeLoose(normalizedEntity),
-                    ) ||
+          const tryLockFandomAnchor = async (
+            candidateTitle: string,
+            isDirectRedirectLookup = false,
+          ): Promise<boolean> => {
+            try {
+              const parsed = await this.fetchAndParse('fandom', candidateTitle);
+              if (!parsed) {
+                return false;
+              }
+              const zhs = parsed.cross_lang_titles?.zh ?? null;
+              const enTitle = parsed.canonical_title;
+
+              const zhsMatchesQuery =
+                Boolean(zhs) &&
+                (normalizeLoose(zhs!) === normalizeLoose(normalizedEntity) ||
+                  normalizeLoose(zhs!).includes(
+                    normalizeLoose(normalizedEntity),
+                  ) ||
+                  (!entityHasSpaces &&
                     normalizeLoose(normalizedEntity).includes(
                       normalizeLoose(zhs!),
-                    ));
+                    )));
 
-                const enMatchesQuery =
-                  !entityIsCjk &&
-                  (isSameTitle(enTitle, initialFandomQuery) ||
-                    normalizeLoose(enTitle).includes(
-                      normalizeLoose(initialFandomQuery),
-                    ));
+              const enMatchesQuery =
+                !entityIsCjk &&
+                (isDirectRedirectLookup ||
+                  isSameTitle(enTitle, initialFandomQuery) ||
+                  isSameTitle(candidateTitle, initialFandomQuery) ||
+                  normalizeLoose(enTitle).includes(
+                    normalizeLoose(initialFandomQuery),
+                  ));
 
-                if (zhs && (zhsMatchesQuery || enMatchesQuery)) {
-                  fandomCanonicalTitle = enTitle;
-                  const zhsAlias = this.aliasRegistry.lookup(zhs);
-                  bilingualAnchor = {
-                    zh: zhs,
-                    en: enTitle,
-                    source: 'fandom_other_languages',
-                    bwiki_url:
-                      safeBuildBwikiUrl(zhsAlias?.canonical_zh ?? zhs) ??
-                      safeBuildBwikiUrl(zhs),
-                    fandom_url: parsed.url,
-                    section_hint:
-                      zhsAlias?.section_hint ??
-                      entityAlias?.section_hint ??
-                      null,
-                  };
-                  addStrategy('fandom_other_languages_anchor');
-                  break;
-                } else if (!entityIsCjk && enMatchesQuery) {
-                  fandomCanonicalTitle = enTitle;
-                  break;
-                }
+              if (zhs && (zhsMatchesQuery || enMatchesQuery)) {
+                fandomCanonicalTitle = enTitle;
+                const zhsAlias = this.aliasRegistry.lookup(zhs);
+                bilingualAnchor = {
+                  zh: zhs,
+                  en: enTitle,
+                  source: 'fandom_other_languages',
+                  bwiki_url:
+                    safeBuildBwikiUrl(zhsAlias?.canonical_zh ?? zhs) ??
+                    safeBuildBwikiUrl(zhs),
+                  fandom_url: parsed.url,
+                  section_hint:
+                    zhsAlias?.section_hint ??
+                    entityAlias?.section_hint ??
+                    null,
+                };
+                addStrategy('fandom_other_languages_anchor');
+                return true;
               }
+              if (!entityIsCjk && enMatchesQuery) {
+                fandomCanonicalTitle = enTitle;
+                return true;
+              }
+              return false;
             } catch (err) {
               // Anchor fetch failure should not abort if it's only a 404
               if (err instanceof ProviderError && err.code !== 'NOT_FOUND') {
                 handleFandomError(err);
               }
+              return false;
             }
+          };
+
+          let anchorLocked = false;
+          for (const anchorCandidate of anchorCandidates.slice(0, 2)) {
+            if (fandomFailed) {
+              break;
+            }
+            if (await tryLockFandomAnchor(anchorCandidate.title, false)) {
+              anchorLocked = true;
+              break;
+            }
+          }
+
+          // Redirect-safe fallback for English aliases not in `aliases.yaml` (e.g. `Morax` -> `Zhongli`,
+          // `Barbatos` -> `Venti`): MediaWiki `action=parse&redirects=1` resolves the canonical target directly.
+          if (
+            !anchorLocked &&
+            !fandomFailed &&
+            !entityIsCjk &&
+            !fandomCanonicalTitle
+          ) {
+            await tryLockFandomAnchor(initialFandomQuery, true);
           }
         }
 
@@ -822,26 +854,41 @@ export class LoreRelationEngine {
               const coTop =
                 cleanCo.find((c) => !c.title.includes('/')) ?? cleanCo[0];
               if (coTop) {
+                const coIsCjk = hasCjk(normalizedCoEntity);
                 try {
                   const parsedCo = await this.fetchAndParse('fandom', coTop.title);
                   if (parsedCo) {
                     const coZhs = parsedCo.cross_lang_titles?.zh ?? null;
-                    if (
-                      !coZhs ||
-                      normalizeLoose(coZhs) === normalizeLoose(normalizedCoEntity) ||
-                      normalizeLoose(coZhs).includes(
-                        normalizeLoose(normalizedCoEntity),
-                      )
-                    ) {
+                    if (coIsCjk) {
+                      if (
+                        coZhs &&
+                        (normalizeLoose(coZhs) ===
+                          normalizeLoose(normalizedCoEntity) ||
+                          normalizeLoose(coZhs).includes(
+                            normalizeLoose(normalizedCoEntity),
+                          ))
+                      ) {
+                        coEntityEn = parsedCo.canonical_title;
+                        if (!coEntityZh) {
+                          coEntityZh = coZhs;
+                        }
+                      }
+                    } else {
                       coEntityEn = parsedCo.canonical_title;
                       if (coZhs && !coEntityZh) {
                         coEntityZh = coZhs;
                       }
                     }
                   }
-                } catch {
-                  // Fallback to top title if parse fails
-                  coEntityEn = coTop.title;
+                } catch (err) {
+                  if (!coIsCjk) {
+                    coEntityEn = coTop.title;
+                  } else if (
+                    err instanceof ProviderError &&
+                    err.code !== 'NOT_FOUND'
+                  ) {
+                    handleFandomError(err);
+                  }
                 }
               }
             } catch (err) {
@@ -870,7 +917,17 @@ export class LoreRelationEngine {
             try {
               const coHits = await this.fandomProvider.search(combinedQuery, 15);
               coOccurrenceCheckedSources.push('fandom');
+              const selfTitlesEn = [
+                entityTermEn,
+                initialFandomQuery,
+                normalizedEntity,
+                coTermEn,
+                normalizedCoEntity,
+              ].filter((t): t is string => Boolean(t));
               for (const hit of coHits) {
+                if (selfTitlesEn.some((self) => isSameTitle(hit.title, self))) {
+                  continue;
+                }
                 if (isFandomRelationNoiseTitle(hit.title, queryContext)) {
                   noiseFilteredCount += 1;
                   continue;
@@ -946,13 +1003,20 @@ export class LoreRelationEngine {
           retry_after_seconds: bwikiApiSnap.retryAfterSeconds,
         });
       } else {
-        // Resolve authoritative Chinese query term (Fandom anchor > alias > core entity > raw Chinese entity)
+        // Resolve authoritative Chinese query term (Fandom anchor > alias section_hint/canonical_zh > core entity > raw Chinese entity).
+        // When an alias maps a specific lore topic into a broader container page via `section_hint`
+        // (e.g. `沙尔·芬德尼尔` -> `蒙德·地理#沙尔·芬德尼尔`), query the specific topic rather than the generic parent page.
         const extractedCore = hasCjk(normalizedEntity)
           ? analyzeQueryForCoreEntity(normalizedEntity).coreEntity
           : null;
+        const aliasTopicZh =
+          entityAlias?.section_hint ?? entityAlias?.canonical_zh ?? null;
         const bwikiEntityQuery =
+          (bilingualAnchor?.source === 'fandom_other_languages'
+            ? bilingualAnchor.zh
+            : null) ??
+          aliasTopicZh ??
           bilingualAnchor?.zh ??
-          entityAlias?.canonical_zh ??
           extractedCore ??
           (hasCjk(normalizedEntity) ? normalizedEntity : null);
 
@@ -1059,115 +1123,94 @@ export class LoreRelationEngine {
           };
 
           if (normalizedCoEntity) {
-            // --- BWIKI Co-Occurrence Mode (<= 2 calls when zh-only, <= 1 call when Fandom healthy) ---
+            // --- BWIKI Co-Occurrence Mode (<= 1 call when Fandom healthy, <= 2 calls when zh-only) ---
             addStrategy('co_occurrence_cross_check');
 
-            let entityHits = await callBwikiSearch(bwikiEntityQuery, 20);
-            if (entityHits !== null && !bwikiFailed) {
-              coOccurrenceCheckedSources.push('bwiki');
-            }
+            const effectiveCoQueryZh =
+              coEntityZh ??
+              (hasCjk(normalizedCoEntity) ? normalizedCoEntity : null);
 
-            // Safe Chinese typo prefix fallback if primary search returned 0 hits (Decision #2)
-            if (
-              !bwikiFailed &&
-              entityHits !== null &&
-              entityHits.length === 0 &&
-              bwikiApiCallsUsed < bwikiApiBudget
-            ) {
-              const trimmed = buildChinesePrefixTrim(bwikiEntityQuery);
-              if (trimmed) {
-                const retryHits = await callBwikiSearch(trimmed, 20);
-                if (retryHits && retryHits.length > 0) {
-                  entityHits = retryHits;
-                  addStrategy('bwiki_search_fallback_no_exact_page');
+            if (effectiveCoQueryZh) {
+              // Run a combined MediaWiki full-text AND search (`entity co_entity`) in 1 single API call
+              // so high-frequency entities (e.g. `派蒙`, `钟离`) aren't truncated out of a single-entity Top-20 pool.
+              const combinedBwikiQuery = `${bwikiEntityQuery} ${effectiveCoQueryZh}`;
+              let combinedHits = await callBwikiSearch(combinedBwikiQuery, 20);
+
+              // Only claim `'bwiki'` checked co-occurrence when a real combined co_entity query succeeded
+              if (combinedHits !== null && !bwikiFailed) {
+                coOccurrenceCheckedSources.push('bwiki');
+              }
+
+              // Safe Chinese typo fallback on the entity term if combined search returned 0 hits and budget allows
+              if (
+                !bwikiFailed &&
+                combinedHits !== null &&
+                combinedHits.length === 0 &&
+                bwikiApiCallsUsed < bwikiApiBudget
+              ) {
+                const trimmed = buildChinesePrefixTrim(bwikiEntityQuery);
+                if (trimmed) {
+                  const retryHits = await callBwikiSearch(
+                    `${trimmed} ${effectiveCoQueryZh}`,
+                    20,
+                  );
+                  const relevantRetry = retryHits
+                    ? filterRelevantPrefixTrimCandidates(retryHits, trimmed)
+                    : null;
+                  if (relevantRetry && relevantRetry.length > 0) {
+                    combinedHits = relevantRetry;
+                    addStrategy('bwiki_search_fallback_no_exact_page');
+                  }
                 }
               }
-            }
 
-            if (entityHits) {
-              addBwikiSearchCandidates(
-                entityHits,
-                new Set<string>(),
-                'mention_only',
-                true,
+              const selfTitlesZh = [
                 bwikiEntityQuery,
-              );
-            }
+                normalizedEntity,
+                effectiveCoQueryZh,
+                normalizedCoEntity,
+              ].filter((t): t is string => Boolean(t));
 
-            const coTermsZh = [coEntityZh, normalizedCoEntity].filter(
-              (t): t is string => Boolean(t),
-            );
-
-            // If we have budget (e.g. `lang="zh"` or Fandom unavailable) and a Chinese co-entity term,
-            // run 1 dedicated search for `co_entity` and intersect the two pools.
-            const effectiveCoQueryZh = coEntityZh ?? (hasCjk(normalizedCoEntity) ? normalizedCoEntity : null);
-            if (
-              !bwikiFailed &&
-              effectiveCoQueryZh &&
-              bwikiApiCallsUsed < bwikiApiBudget
-            ) {
-              const coHits = await callBwikiSearch(effectiveCoQueryZh, 20);
-              if (coHits) {
-                const coMap = new Map<string, ProviderSearchCandidate>();
-                for (const h of coHits) {
-                  if (isBwikiRelationNoiseTitle(h.title, queryContext)) {
+              if (combinedHits) {
+                for (const hit of combinedHits) {
+                  if (selfTitlesZh.some((self) => isSameTitle(hit.title, self))) {
+                    continue;
+                  }
+                  if (isBwikiRelationNoiseTitle(hit.title, queryContext)) {
                     noiseFilteredCount += 1;
                     continue;
                   }
-                  coMap.set(normalizeLookupKey(h.title), h);
-                }
-
-                // Mark intersection in entity pool
-                for (const [key, cand] of bwikiCandidatesMap.entries()) {
-                  if (coMap.has(key)) {
-                    cand.co_entity_matched = true;
-                    cand.relation_signal = 'co_occurrence';
-                    cand.confidence = 'high';
-                  }
-                }
-
-                // Also inspect co_entity hits whose title/snippet explicitly mentions entity
-                const entityTermsZh = [
-                  bwikiEntityQuery,
-                  normalizedEntity,
-                ].filter(Boolean);
-                for (const [key, coHit] of coMap.entries()) {
+                  const key = normalizeLookupKey(hit.title);
                   if (bwikiCandidatesMap.has(key)) {
                     continue;
                   }
-                  if (
-                    textMentionsTerm(coHit.title, coHit.snippet, entityTermsZh)
-                  ) {
-                    bwikiCandidatesMap.set(key, {
-                      title: coHit.title,
-                      url: coHit.url,
-                      source_site: 'bwiki',
-                      language: 'zh',
-                      entry_type: inferCandidateEntryType(
-                        coHit.title,
-                        coHit.snippet,
-                      ),
-                      relation_signal: 'co_occurrence',
-                      confidence: 'high',
-                      snippet: coHit.snippet,
-                      cross_lang_titles: null,
-                      co_entity_matched: true,
-                      orderIndex: orderCounter++,
-                    });
-                  }
+                  bwikiCandidatesMap.set(key, {
+                    title: hit.title,
+                    url: hit.url,
+                    source_site: 'bwiki',
+                    language: 'zh',
+                    entry_type: inferCandidateEntryType(hit.title, hit.snippet),
+                    relation_signal: 'co_occurrence',
+                    confidence: 'high',
+                    snippet: hit.snippet,
+                    cross_lang_titles: null,
+                    co_entity_matched: true,
+                    orderIndex: orderCounter++,
+                  });
                 }
               }
-            }
-
-            // Mark BWIKI candidates whose title/snippet directly mentions co_entity
-            for (const cand of bwikiCandidatesMap.values()) {
-              if (
-                !cand.co_entity_matched &&
-                textMentionsTerm(cand.title, cand.snippet, coTermsZh)
-              ) {
-                cand.co_entity_matched = true;
-                cand.relation_signal = 'co_occurrence';
-                cand.confidence = 'high';
+            } else {
+              // No Chinese equivalent could be resolved for an English-only `co_entity`:
+              // run single-entity search for context, but do NOT claim `bwiki` checked `co_entity`.
+              const entityHits = await callBwikiSearch(bwikiEntityQuery, 20);
+              if (entityHits) {
+                addBwikiSearchCandidates(
+                  entityHits,
+                  new Set<string>(),
+                  'mention_only',
+                  true,
+                  bwikiEntityQuery,
+                );
               }
             }
           } else {
@@ -1194,6 +1237,27 @@ export class LoreRelationEngine {
                     knownStandalonePage = false;
                   } else {
                     knownStandalonePage = 'unknown';
+                    // Never silently swallow CDN 567/timeout errors (prevents caching degraded results for 8h)
+                    if (
+                      err instanceof ProviderError &&
+                      (err.code === 'SOURCE_TIMEOUT' ||
+                        err.code === 'RATE_LIMITED_COOLDOWN' ||
+                        err.code === 'WAF_BLOCKED')
+                    ) {
+                      degraded = true;
+                      addWarning({
+                        code:
+                          err.code === 'RATE_LIMITED_COOLDOWN' ||
+                          err.code === 'WAF_BLOCKED'
+                            ? 'CIRCUIT_BREAKER_OPEN'
+                            : 'SOURCE_DEGRADED',
+                        source: 'bwiki',
+                        message: err.message,
+                        ...(err.retryAfterSeconds !== undefined
+                          ? { retry_after_seconds: err.retryAfterSeconds }
+                          : {}),
+                      });
+                    }
                   }
                 }
               }
@@ -1215,8 +1279,11 @@ export class LoreRelationEngine {
                 const trimmed = buildChinesePrefixTrim(bwikiEntityQuery);
                 if (trimmed) {
                   const retryHits = await callBwikiSearch(trimmed, 20);
-                  if (retryHits && retryHits.length > 0) {
-                    searchHits = retryHits;
+                  const relevantRetry = retryHits
+                    ? filterRelevantPrefixTrimCandidates(retryHits, trimmed)
+                    : null;
+                  if (relevantRetry && relevantRetry.length > 0) {
+                    searchHits = relevantRetry;
                   }
                 }
               }
@@ -1392,13 +1459,53 @@ export class LoreRelationEngine {
       });
     }
 
+    // --- Step 4b: Deterministic Batch Category Enrichment for Fandom when `entry_types` is active ---
+    // Uses 1 single MediaWiki `prop=categories` batch call (up to 50 titles) to replace brittle
+    // snippet heuristics with real wiki categories and eliminate `entry_types` false negatives.
+    if (
+      requestedEntryTypes &&
+      fandomCandidatesMap.size > 0 &&
+      !fandomFailed &&
+      this.fandomProvider.getPageCategories
+    ) {
+      const fandomTitles = Array.from(fandomCandidatesMap.values()).map(
+        (c) => c.title,
+      );
+      const catsMap = await this.fandomProvider.getPageCategories(fandomTitles);
+      if (catsMap.size > 0) {
+        for (const cand of fandomCandidatesMap.values()) {
+          const cats = catsMap.get(cand.title.toLowerCase());
+          if (cats && cats.length > 0) {
+            cand.entry_type = inferEntryTypeFromCategories(
+              cand.title,
+              cats,
+              'fandom',
+            );
+          }
+        }
+      }
+    }
+
     // --- Step 5: Filter by `entry_types`, Rank, Balance Sources, & Build Co-Occurrence Summary ---
+    const excludedCoMatchedByType: Array<{ title: string; entry_type: EntryType }> = [];
+    const excludedOtherByType: Array<{ title: string; entry_type: EntryType }> = [];
     const filterAndSort = (
       pool: Iterable<InternalRelationCandidate>,
     ): InternalRelationCandidate[] => {
       const arr: InternalRelationCandidate[] = [];
       for (const item of pool) {
         if (requestedEntryTypes && !requestedEntryTypes.has(item.entry_type)) {
+          if (item.co_entity_matched) {
+            excludedCoMatchedByType.push({
+              title: item.title,
+              entry_type: item.entry_type,
+            });
+          } else if (item.entry_type === 'other') {
+            excludedOtherByType.push({
+              title: item.title,
+              entry_type: item.entry_type,
+            });
+          }
           continue;
         }
         arr.push(item);
@@ -1516,11 +1623,37 @@ export class LoreRelationEngine {
     }
 
     if (relations.length === 0) {
+      let excludedNote = '';
+      if (requestedEntryTypes && excludedCoMatchedByType.length > 0) {
+        // Prioritize adjacent primary carriers (e.g. `item` when searching `book`, like `Before Sun and Moon`)
+        const prioritized = [...excludedCoMatchedByType].sort((a, b) => {
+          const score = (t: EntryType) =>
+            requestedEntryTypes.has('book') && t === 'item'
+              ? 3
+              : PRIMARY_CARRIER_TYPES.has(t)
+                ? 2
+                : t === 'other'
+                  ? 1
+                  : 0;
+          return score(b.entry_type) - score(a.entry_type);
+        });
+        const sample = prioritized
+          .slice(0, 4)
+          .map((e) => `"${e.title}" [${e.entry_type}]`)
+          .join(', ');
+        excludedNote = ` Note: ${excludedCoMatchedByType.length} co-occurring candidate(s) had other/unverified types (${sample}) and were excluded by entry_types; retry without entry_types or include "item" to inspect them.`;
+      } else if (requestedEntryTypes && excludedOtherByType.length > 0) {
+        const sample = excludedOtherByType
+          .slice(0, 3)
+          .map((e) => `"${e.title}"`)
+          .join(', ');
+        excludedNote = ` Note: ${excludedOtherByType.length} uncategorized candidate(s) (e.g. ${sample}) could not be verified without fetching full pages; retry without entry_types to inspect them.`;
+      }
       addWarning({
         code: 'NO_SEARCH_MATCH',
         message: normalizedCoEntity
-          ? `No related entries found matching "${normalizedEntity}" with co_entity "${normalizedCoEntity}"${requestedEntryTypes ? ` in entry_types [${Array.from(requestedEntryTypes).join(', ')}]` : ''}.`
-          : `No related entries found for "${normalizedEntity}"${requestedEntryTypes ? ` in entry_types [${Array.from(requestedEntryTypes).join(', ')}]` : ''}.`,
+          ? `No related entries found matching "${normalizedEntity}" with co_entity "${normalizedCoEntity}"${requestedEntryTypes ? ` in entry_types [${Array.from(requestedEntryTypes).join(', ')}]` : ''}.${excludedNote}`
+          : `No related entries found for "${normalizedEntity}"${requestedEntryTypes ? ` in entry_types [${Array.from(requestedEntryTypes).join(', ')}]` : ''}.${excludedNote}`,
       });
     }
 

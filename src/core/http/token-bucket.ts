@@ -142,9 +142,8 @@ export function createBwikiApiRateLimiter(options?: {
 }
 
 /**
- * Polite single-concurrency token-bucket limiter for BWIKI `/ys/<Title>` CDN HTML page reads.
- * Tuned in Phase 3 real-network testing: burst = 3 with 1 s minSpacing and 1 token / 2.5 s steady
- * refill avoids EdgeOne short-window 567 bursts observed under rapid 500 ms back-to-back reads.
+ * Polite single-concurrency token-bucket limiter for BWIKI `/ys/<Title>` page reads:
+ * burst = 3 with 1 s minimum spacing and 1 token / 2.5 s steady refill.
  */
 export function createBwikiPageRateLimiter(options?: {
   clock?: Clock;

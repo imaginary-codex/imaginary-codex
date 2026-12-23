@@ -95,5 +95,11 @@ export interface LoreProvider {
    */
   getBacklinks?(title: string, limit: number): Promise<ProviderBacklinksResult>;
 
+  /**
+   * Optional batch category lookup for deterministic `entry_types` classification.
+   * Returns a Map keyed by normalized title -> non-hidden category names.
+   */
+  getPageCategories?(titles: string[]): Promise<Map<string, string[]>>;
+
   probeHealth(): Promise<ProviderHealthProbe>;
 }

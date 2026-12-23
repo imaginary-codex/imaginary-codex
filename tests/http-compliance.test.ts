@@ -4,6 +4,7 @@ import {
   buildHonestUserAgent,
   CompliantHttpClient,
   HttpComplianceError,
+  shouldBypassProxy,
   type HttpRequest,
   type HttpTransport,
 } from '../src/core/http/http-client.js';
@@ -103,5 +104,29 @@ describe('HTTP request header compliance assertions', () => {
         referer: 'https://wiki.biligame.com/ys/',
       }),
     ).toThrow(HttpComplianceError);
+  });
+
+  it('Audit H-4: handles wildcard (*.domain) and :port entries in NO_PROXY cleanly', () => {
+    expect(
+      shouldBypassProxy('https://wiki.biligame.com/ys/原神', '*.biligame.com'),
+    ).toBe(true);
+    expect(
+      shouldBypassProxy(
+        'https://wiki.biligame.com/ys/原神',
+        'wiki.biligame.com:443',
+      ),
+    ).toBe(true);
+    expect(
+      shouldBypassProxy('https://wiki.biligame.com/ys/原神', '.biligame.com'),
+    ).toBe(true);
+    expect(
+      shouldBypassProxy(
+        'https://genshin-impact.fandom.com/api.php',
+        '*.biligame.com,localhost:8080',
+      ),
+    ).toBe(false);
+    expect(
+      shouldBypassProxy('https://genshin-impact.fandom.com/api.php', '*'),
+    ).toBe(true);
   });
 });

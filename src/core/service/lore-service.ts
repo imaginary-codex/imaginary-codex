@@ -258,7 +258,9 @@ export class LoreService {
     const matched =
       this.aliasRegistry.lookup(page.canonical_title) ??
       this.aliasRegistry.lookup(requestedTitle);
-    if (!matched?.canonical_en) {
+    // Do not stamp a sub-topic alias (`section_hint`) as the page-level cross-lang title
+    // of a broader parent container page (e.g. `蒙德·地理` != `Sal Vindagnyr`).
+    if (!matched?.canonical_en || matched.section_hint) {
       return page;
     }
     const zhNorm = normalizeLookupKey(page.canonical_title);
@@ -378,11 +380,17 @@ export class LoreService {
       while (data.citations.length > 0 && measure() > maxBytes) {
         data.citations.pop();
       }
+      while (data.change_history.length > 0 && measure() > maxBytes) {
+        data.change_history.pop();
+      }
       for (let i = data.sections.length - 1; i >= 0 && measure() > maxBytes; i--) {
         const sec = data.sections[i];
         if (sec && sec.internal_links.length > 0) {
           sec.internal_links = [];
         }
+      }
+      while (data.sections.length > 1 && measure() > maxBytes) {
+        data.sections.pop();
       }
       if (data.sections.length > 0 && measure() > maxBytes) {
         const last = data.sections[data.sections.length - 1]!;
@@ -391,15 +399,15 @@ export class LoreService {
           JSON.stringify(last.content),
           'utf8',
         );
-        const targetBytes = Math.max(120, currentContentBytes - excess - 32);
+        const targetBytes = Math.max(0, currentContentBytes - excess - 32);
         last.content = sliceTextToByteBudget(last.content, targetBytes);
         last.estimated_tokens = estimateTokens(last.content);
         last.truncated = true;
-        data.token_budget.estimated_returned = data.sections.reduce(
-          (sum, s) => sum + s.estimated_tokens,
-          0,
-        );
       }
+      data.token_budget.estimated_returned = data.sections.reduce(
+        (sum, s) => sum + s.estimated_tokens,
+        0,
+      );
     }
 
     // Two-pass exact byte stamp (stabilizes integer digit length)
@@ -729,6 +737,18 @@ export class LoreService {
       }
 
       const warnings: WarningItem[] = [...page.warnings];
+      const expectedSectionsBeforeByteGuard = cleanInput.filter_keyword
+        ? outline.sections.length
+        : outline.h3_collapsed
+          ? page.sections.filter((s) => s.level !== 3).length
+          : page.sections.length;
+      if (outline.sections.length < expectedSectionsBeforeByteGuard) {
+        warnings.push({
+          code: 'CONTENT_TRUNCATED_BY_BUDGET',
+          source,
+          message: `Large outline (${outline.total_sections} total sections) was capped to ${outline.sections.length} sections to stay within the response byte budget. Pass filter_keyword to locate specific sections.`,
+        });
+      }
       if (source === 'bwiki') {
         warnings.push({
           code: 'CACHE_STALENESS_NOTICE',

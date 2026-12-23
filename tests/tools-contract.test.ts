@@ -1010,4 +1010,153 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
       searchRes.data?.top_entry_preview?.sections.length,
     ).toBeLessThanOrEqual(8);
   });
+
+  it('Audit H-2/H-3 regression: splits Chinese paragraphs without spaces for keyword windows, enforces strict max_bytes with change_history & cursor resumption, bounds giant H2 outlines <=16KB, and skips section_hint cross_lang backfill', async () => {
+    const cacheDir = await makeTempDir();
+    const clock = new VirtualClock(1_700_000_000_000);
+
+    // 1. H-2: >600-char Chinese paragraph without spaces + keyword straddling 420-char boundary
+    const cnPrefix = '北境星穹编年史记载着远古时代的城邦兴衰。'.repeat(21); // 420 chars with `。`
+    const cnBoundaryTarget = '时之执政秘密铭文';
+    const cnUnbroken = '甲'.repeat(418) + cnBoundaryTarget + '乙'.repeat(200);
+    const cnHtml = `<script>RLCONF={"wgTitle":"北境长卷","wgCategories":["书籍"],"wgRevisionId":801};</script>
+      <div class="mw-parser-output">
+        <p>导语。</p>
+        <h2><span class="mw-headline" id="第一卷">第一卷</span></h2>
+        <p>${cnPrefix}此处记载了星辰陨落的真相。${cnPrefix}</p>
+        <h2><span class="mw-headline" id="第二卷">第二卷</span></h2>
+        <p>${cnUnbroken}</p>
+      </div>`;
+
+    // 2. H-3a: Heavy Fandom page with 10 change-history items + 3 sections for max_bytes=2048 guard
+    const chLis = Array.from(
+      { length: 10 },
+      (_, i) =>
+        `<li>Version 1.${i} - Detailed synthetic text revision description for version 1.${i} noting multiple adjustments.</li>`,
+    ).join('');
+    const heavyChFandomHtml = `<div class="mw-parser-output">
+      <p>Lead text.</p>
+      <h2><span class="mw-headline" id="Part_One">Part One</span></h2>
+      <p>${'First section lore text for pagination and byte budget testing. '.repeat(12)}</p>
+      <h2><span class="mw-headline" id="Part_Two">Part Two</span></h2>
+      <p>${'Second section lore text that must remain reachable via next_cursor. '.repeat(12)}</p>
+      <h2><span class="mw-headline" id="Part_Three">Part Three</span></h2>
+      <p>${'Third section lore text. '.repeat(12)}</p>
+      <div class="change-history"><div class="change-history-content"><ul>${chLis}</ul></div></div>
+    </div>`;
+
+    // 3. H-3b: Giant 90-H2 BWIKI index page (exceeds 20KB if uncapped)
+    const ninetyH2s = Array.from(
+      { length: 90 },
+      (_, i) =>
+        `<h2><span class="mw-headline" id="专题_${i + 1}">虚构大百科专题索引第${i + 1}节</span></h2><p>概要文本。</p>`,
+    ).join('');
+    const giantOutlineHtml = `<script>RLCONF={"wgTitle":"虚构巨型索引","wgCategories":["北陆图书馆"],"wgRevisionId":802};</script>
+      <div class="mw-parser-output"><p>${'总览导语。'.repeat(80)}</p>${ninetyH2s}</div>`;
+
+    // 4. Container page mapped via section_hint alias (`北境·地理` != `Northspire Tower`)
+    const containerHtml = `<script>RLCONF={"wgTitle":"北境·地理","wgCategories":["地点"],"wgRevisionId":803};</script>
+      <div class="mw-parser-output"><h2><span class="mw-headline" id="风之废墟">风之废墟</span></h2><p>无关子区域。</p></div>`;
+
+    const transport = new RecordingMockTransport((req) => {
+      if (req.url.endsWith(`/ys/${encodeURIComponent('北境长卷')}`)) {
+        return { status: 200, headers: {}, body: cnHtml };
+      }
+      if (req.url.endsWith(`/ys/${encodeURIComponent('虚构巨型索引')}`)) {
+        return { status: 200, headers: {}, body: giantOutlineHtml };
+      }
+      if (req.url.endsWith(`/ys/${encodeURIComponent('北境·地理')}`)) {
+        return { status: 200, headers: {}, body: containerHtml };
+      }
+      if (req.url.includes('genshin-impact.fandom.com')) {
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            parse: {
+              title: 'Heavy Change History Page',
+              revid: 804,
+              categories: [{ category: 'Lore' }],
+              text: heavyChFandomHtml,
+            },
+          }),
+        };
+      }
+      return { status: 404, headers: {}, body: 'Not found' };
+    });
+
+    const service = new LoreService({
+      config: loadRuntimeConfig({
+        IMAGINARY_CODEX_CACHE_DIR: cacheDir,
+        IMAGINARY_CODEX_SOURCES: 'both',
+      }),
+      transport,
+      aliasRegistry: AliasRegistry.fromEntries([
+        {
+          canonical_zh: '北境·地理',
+          canonical_en: 'Northspire Tower',
+          section_hint: '沙尔·北境钟塔',
+          variants: ['北境钟塔'],
+        },
+      ]),
+      clock,
+    });
+
+    // H-2 check: Chinese sentence split without spaces & 420-char boundary overlap
+    const kwSentence = await service.readEntrySections({
+      title: '北境长卷',
+      source: 'bwiki',
+      keyword: '星辰陨落',
+    });
+    expect(validators.read(kwSentence)).toBe(true);
+    expect(kwSentence.data?.keyword_match_info?.matched_lines).toBe(1);
+    expect(kwSentence.data?.sections[0]?.content).toContain('星辰陨落');
+
+    const kwBoundary = await service.readEntrySections({
+      title: '北境长卷',
+      source: 'bwiki',
+      keyword: cnBoundaryTarget,
+    });
+    expect(validators.read(kwBoundary)).toBe(true);
+    expect(kwBoundary.data?.keyword_match_info?.matched_lines).toBeGreaterThanOrEqual(1);
+    expect(kwBoundary.data?.sections[0]?.content).toContain(cnBoundaryTarget);
+
+    // H-3a check: strict max_bytes=2048 invariant even with 10 change_history entries + cursor resumption
+    const strictSmall = await service.readEntrySections({
+      title: 'Heavy Change History Page',
+      source: 'fandom',
+      section_ids: ['s1', 's2', 's3'],
+      include_change_history: true,
+      max_bytes: 2_048,
+    });
+    expect(validators.read(strictSmall)).toBe(true);
+    const strictBytes = Buffer.byteLength(JSON.stringify(strictSmall), 'utf8');
+    expect(strictSmall.data?.response_bytes).toBe(strictBytes);
+    expect(strictBytes).toBeLessThanOrEqual(2_048);
+    expect(strictSmall.data?.sections[0]?.content.length).toBeGreaterThan(0);
+    expect(strictSmall.data?.pagination.has_more).toBe(true);
+    expect(strictSmall.data?.pagination.next_cursor).toBeTruthy();
+
+    // H-3b check: giant 90-H2 outline stays <= 16 KB and warns CONTENT_TRUNCATED_BY_BUDGET
+    const giantOutline = await service.getEntryOutline({
+      title: '虚构巨型索引',
+      source: 'bwiki',
+    });
+    expect(validators.outline(giantOutline)).toBe(true);
+    const giantBytes = Buffer.byteLength(JSON.stringify(giantOutline), 'utf8');
+    expect(giantBytes).toBeLessThanOrEqual(16_384);
+    expect(giantOutline.data?.total_sections).toBe(91); // __lead__ + 90 H2
+    expect(giantOutline.data?.sections.length).toBeLessThan(91);
+    expect(
+      giantOutline.warnings.some((w) => w.code === 'CONTENT_TRUNCATED_BY_BUDGET'),
+    ).toBe(true);
+
+    // U5-3 container guard: `北境·地理` must NOT be falsely stamped with sub-topic `Northspire Tower`
+    const containerOutline = await service.getEntryOutline({
+      title: '北境·地理',
+      source: 'bwiki',
+    });
+    expect(validators.outline(containerOutline)).toBe(true);
+    expect(containerOutline.data?.cross_lang_titles).toBeNull();
+  });
 });
