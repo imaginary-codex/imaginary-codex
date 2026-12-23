@@ -11,6 +11,7 @@ import {
 export interface AliasEntry {
   canonical_zh?: string | null;
   canonical_en?: string | null;
+  section_hint?: string | null;
   variants?: string[];
 }
 
@@ -78,6 +79,9 @@ export class AliasRegistry {
           canonical_en: entry.canonical_en
             ? normalizeInlineText(entry.canonical_en)
             : null,
+          section_hint: entry.section_hint
+            ? normalizeMiddleDot(entry.section_hint)
+            : null,
           variants: entry.variants,
         });
       }
@@ -97,6 +101,7 @@ export class AliasRegistry {
       matched_from: normalizeSearchQuery(query),
       canonical_zh: entry.canonical_zh ?? null,
       canonical_en: entry.canonical_en ?? null,
+      ...(entry.section_hint ? { section_hint: entry.section_hint } : {}),
     };
   }
 

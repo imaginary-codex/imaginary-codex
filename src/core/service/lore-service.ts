@@ -560,12 +560,14 @@ export class LoreService {
     const lang = validated.value.lang ?? 'both';
     const limit = validated.value.limit ?? 5;
     const includeTopOutline = validated.value.include_top_outline ?? true;
+    const entryTypes = validated.value.entry_types;
 
     const searchCacheKey = JSON.stringify({
       q: normalizeLookupKey(rawQuery),
       lang,
       limit,
       top: includeTopOutline,
+      entryTypes: entryTypes ? [...entryTypes].sort() : null,
       sources: this.config.sources,
     });
 
@@ -598,6 +600,7 @@ export class LoreService {
           lang,
           limit,
           include_top_outline: includeTopOutline,
+          ...(entryTypes ? { entry_types: entryTypes } : {}),
         });
 
         // Only cache non-degraded successful search responses so outages aren't pinned

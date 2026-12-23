@@ -6,10 +6,13 @@ import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import {
   AliasRegistry,
+  analyzeQueryForCoreEntity,
+  buildChinesePrefixTrim,
   BwikiProvider,
   CompliantHttpClient,
   DEFAULT_FANDOM_TIMEOUT_MS,
   FandomProvider,
+  generateChineseMorphVariants,
   HttpTimeoutError,
   isFandomNoiseTitle,
   loadRuntimeConfig,
@@ -862,5 +865,426 @@ describe('Phase 2B: LoreSearchEngine 5-tier priority pipeline & cross-language a
     expect(missed.error?.source).toBe('bwiki');
     expect(missed.degraded).toBe(true);
     expect(validateSearchOutput(missed)).toBe(true);
+  });
+
+  it('v0.2 Phase 2B (zero-alias): locks Fandom #Other_Languages bilingual_anchor even after BWIKI Tier 2 hit, and uses anchored official ZH for Tier 4 when CDN 404s', async () => {
+    const fandomHtml = readFixture('fx-mix-02-fandom-editorial-blockquote.html');
+    const bwikiHtml = readFixture('fx-mix-01-bwiki-mixed-pre.html');
+
+    // Case 1: BWIKI Tier 2 already hits `银松观察者`, yet Fandom #Other_Languages still locks
+    // `bilingual_anchor` and aligns BOTH results with ZERO aliases.yaml entries!
+    const clock1 = new VirtualClock(700_000);
+    const circuit1 = new SessionCircuitBreaker({ clock: clock1 });
+    const transport1 = new MockTransport((req) => {
+      if (req.url.endsWith(`/ys/${encodeURIComponent('银松观察者')}`)) {
+        return htmlResponse(bwikiHtml, 200);
+      }
+      if (req.url.includes('genshin-impact.fandom.com/api.php')) {
+        const parsed = new URL(req.url);
+        if (parsed.searchParams.get('list') === 'search') {
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: 'Silverpine Observer',
+                  snippet: 'Synthetic archivist.',
+                  timestamp: '2026-12-10T10:00:00Z',
+                },
+              ],
+            },
+          });
+        }
+        if (parsed.searchParams.get('action') === 'parse') {
+          return jsonResponse({
+            parse: {
+              title: 'Silverpine Observer',
+              revid: 441200,
+              categories: [{ category: 'Historical_Characters' }],
+              text: fandomHtml,
+            },
+          });
+        }
+      }
+      return htmlResponse('Not found', 404);
+    });
+
+    const http1 = new CompliantHttpClient({ transport: transport1 });
+    const engine1 = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: http1, circuitBreaker: circuit1, clock: clock1 }),
+      fandomProvider: new FandomProvider({ httpClient: http1, circuitBreaker: circuit1, clock: clock1 }),
+      circuitBreaker: circuit1,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      clock: clock1,
+    });
+
+    const alignedRes = await engine1.search({
+      query: '银松观察者',
+      lang: 'both',
+    });
+    expect(alignedRes.error).toBeNull();
+    expect(alignedRes.data?.bilingual_anchor?.source).toBe('fandom_other_languages');
+    expect(alignedRes.data?.bilingual_anchor?.zh).toBe('银松·观察者');
+    expect(alignedRes.data?.bilingual_anchor?.en).toBe('Silverpine Observer');
+    expect(alignedRes.data?.results[0]?.alignment_status).toBe('aligned');
+    expect(alignedRes.data?.results[1]?.alignment_status).toBe('aligned');
+    expect(
+      alignedRes.warnings.some((w) => w.code === 'LOW_CONFIDENCE_CROSS_LANG'),
+    ).toBe(false);
+    expect(
+      transport1.requests.filter((r) => r.url.includes('/ys/api.php')),
+    ).toHaveLength(0);
+    expect(validateSearchOutput(alignedRes)).toBe(true);
+
+    // Case 2: Official ZH (`银松·观察者`) has no standalone BWIKI CDN page (404), so Tier 4
+    // searches BWIKI API using the anchored official ZH name instead of raw English!
+    const clock2 = new VirtualClock(710_000);
+    const circuit2 = new SessionCircuitBreaker({ clock: clock2 });
+    const bwikiApiQueries: string[] = [];
+    const transport2 = new MockTransport((req) => {
+      if (req.url.includes('genshin-impact.fandom.com/api.php')) {
+        const parsed = new URL(req.url);
+        if (parsed.searchParams.get('list') === 'search') {
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: 'Silverpine Observer',
+                  snippet: 'Synthetic archivist.',
+                },
+              ],
+            },
+          });
+        }
+        if (parsed.searchParams.get('action') === 'parse') {
+          return jsonResponse({
+            parse: {
+              title: 'Silverpine Observer',
+              revid: 441200,
+              categories: [{ category: 'Historical_Characters' }],
+              text: fandomHtml,
+            },
+          });
+        }
+      }
+      if (req.url.includes('/ys/api.php')) {
+        const q = new URL(req.url).searchParams.get('srsearch') ?? '';
+        bwikiApiQueries.push(q);
+        if (q === '银松·观察者') {
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: '雾钟回廊',
+                  snippet: '记录了银松·观察者相关考据。',
+                },
+              ],
+            },
+          });
+        }
+        return jsonResponse({ query: { search: [] } });
+      }
+      return htmlResponse('Not found', 404);
+    });
+
+    const http2 = new CompliantHttpClient({ transport: transport2 });
+    const engine2 = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: http2, circuitBreaker: circuit2, clock: clock2 }),
+      fandomProvider: new FandomProvider({ httpClient: http2, circuitBreaker: circuit2, clock: clock2 }),
+      circuitBreaker: circuit2,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      clock: clock2,
+    });
+
+    const bridgedTier4 = await engine2.search({
+      query: 'Silverpine Observer',
+      lang: 'both',
+      include_top_outline: false,
+    });
+    expect(bwikiApiQueries).toEqual(['银松·观察者']);
+    expect(bridgedTier4.data?.bilingual_anchor?.zh).toBe('银松·观察者');
+    expect(bridgedTier4.data?.fallback_applied).toEqual({
+      type: 'cross_lang_bridge',
+      effective_query: '银松·观察者',
+    });
+    expect(bridgedTier4.data?.results.some((r) => r.title === '雾钟回廊')).toBe(
+      true,
+    );
+    expect(validateSearchOutput(bridgedTier4)).toBe(true);
+  });
+
+  it('v0.2 Phase 2B (zero-alias, IMP-02/06 + U4/U7): blocks concept-suffix prefix_trim, extracts core entity from compound/question queries, normalizes Chinese particle forms via CDN, and recovers unlisted typos', async () => {
+    // Pure helper unit assertions (zero alias table)
+    expect(buildChinesePrefixTrim('虚构旅伴身份')).toBeNull();
+    expect(buildChinesePrefixTrim('星穹剧情')).toBeNull();
+    expect(buildChinesePrefixTrim('星穹密约因')).toBe('星穹密约');
+    expect(analyzeQueryForCoreEntity('虚构旅伴身份')).toEqual({
+      coreEntity: '虚构旅伴',
+      droppedTerms: ['身份'],
+    });
+    expect(analyzeQueryForCoreEntity('霜钟古国的历史是什么样的？')).toEqual({
+      coreEntity: '霜钟古国',
+      droppedTerms: ['的历史是什么样的'],
+    });
+    expect(generateChineseMorphVariants('旅伴的匣子')).toEqual(['旅伴之匣']);
+    expect(generateChineseMorphVariants('旅伴的箱子')).toEqual([
+      '旅伴之匣',
+      '旅伴之箱',
+    ]);
+
+    // U4 anti-overfitting check: default aliases.yaml must NOT hardcode typo `密合之约因`
+    const defaultAliases = AliasRegistry.loadDefault();
+    expect(defaultAliases.lookup('密合之约因')).toBeNull();
+    expect(defaultAliases.lookup('沙尔·芬德尼尔')?.section_hint).toBe(
+      '沙尔·芬德尼尔',
+    );
+
+    const clock = new VirtualClock(750_000);
+    const circuit = new SessionCircuitBreaker({ clock });
+    const apiQueries: string[] = [];
+    const transport = new MockTransport((req) => {
+      if (req.url.endsWith(`/ys/${encodeURIComponent('旅伴之匣')}`)) {
+        return htmlResponse(
+          `<script>RLCONF={"wgTitle":"旅伴之匣","wgCategories":["任务道具"],"wgRevisionId":301};</script>` +
+            `<div class="mw-parser-output"><p>旅伴之匣道具简介。</p><h2><span class="mw-headline" id="描述">描述</span></h2><p>虚构实装描述。</p></div>`,
+          200,
+        );
+      }
+      if (req.url.includes('/ys/api.php')) {
+        const q = new URL(req.url).searchParams.get('srsearch') ?? '';
+        apiQueries.push(q);
+        if (q === '虚构旅伴') {
+          return jsonResponse({
+            query: {
+              search: [{ title: '虚构旅伴', snippet: '虚构角色词条。' }],
+            },
+          });
+        }
+        if (q === '霜钟古国') {
+          return jsonResponse({
+            query: {
+              search: [{ title: '霜钟古国', snippet: '虚构古国遗址记录。' }],
+            },
+          });
+        }
+        if (q === '星穹密约') {
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: '北境密卷',
+                  snippet: '书中多次提及星穹密约仪式的来历。',
+                },
+              ],
+            },
+          });
+        }
+        if (q === '云塔古卷') {
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: '云塔古卷残编',
+                  snippet: '收录云塔古卷相关抄本。',
+                },
+              ],
+            },
+          });
+        }
+        return jsonResponse({ query: { search: [] } });
+      }
+      return htmlResponse('Not found', 404);
+    });
+
+    const http = new CompliantHttpClient({ transport });
+    const engine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      circuitBreaker: circuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'zh',
+      clock,
+    });
+
+    // 1. Algorithmic Chinese particle normalization (`旅伴的匣子` -> `旅伴之匣`) hits CDN with 0 BWIKI API calls
+    const morphRes = await engine.search({
+      query: '旅伴的匣子',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(apiQueries).toHaveLength(0);
+    expect(morphRes.data?.results[0]?.title).toBe('旅伴之匣');
+    expect(morphRes.data?.original_query).toBe('旅伴的匣子');
+    expect(morphRes.data?.effective_query).toBe('旅伴之匣');
+    expect(morphRes.data?.search_scope).toBe('direct_title_only');
+    expect(validateSearchOutput(morphRes)).toBe(true);
+
+    // 2. Compound concept query (`虚构旅伴身份`): NEVER calls `虚构旅伴身`; cleanly splits to `虚构旅伴` + echoes dropped_terms
+    const conceptRes = await engine.search({
+      query: '虚构旅伴身份',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(apiQueries).not.toContain('虚构旅伴身');
+    expect(conceptRes.data?.results[0]?.title).toBe('虚构旅伴');
+    expect(conceptRes.data?.original_query).toBe('虚构旅伴身份');
+    expect(conceptRes.data?.effective_query).toBe('虚构旅伴');
+    expect(conceptRes.data?.dropped_terms).toEqual(['身份']);
+    expect(conceptRes.data?.fallback_applied.type).toBe('multiword_split');
+    expect(validateSearchOutput(conceptRes)).toBe(true);
+
+    // 3. Long natural-language Chinese question (`U7`): extracts `霜钟古国` BEFORE hitting BWIKI API (1 API call!)
+    const beforeQuestionCount = apiQueries.length;
+    const questionRes = await engine.search({
+      query: '霜钟古国的历史是什么样的？',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(apiQueries.length - beforeQuestionCount).toBe(1);
+    expect(apiQueries[apiQueries.length - 1]).toBe('霜钟古国');
+    expect(questionRes.data?.results[0]?.title).toBe('霜钟古国');
+    expect(questionRes.data?.dropped_terms).toEqual(['的历史是什么样的']);
+    expect(validateSearchOutput(questionRes)).toBe(true);
+
+    // 4. Two independent unlisted Chinese typos (`U4`): both recover via safe prefix_trim
+    const typo1 = await engine.search({
+      query: '星穹密约因',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(typo1.data?.fallback_applied).toEqual({
+      type: 'prefix_trim',
+      effective_query: '星穹密约',
+    });
+    expect(typo1.data?.results[0]?.title).toBe('北境密卷');
+    expect(validateSearchOutput(typo1)).toBe(true);
+
+    const typo2 = await engine.search({
+      query: '云塔古卷错',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(typo2.data?.fallback_applied).toEqual({
+      type: 'prefix_trim',
+      effective_query: '云塔古卷',
+    });
+    expect(typo2.data?.results[0]?.title).toBe('云塔古卷残编');
+    expect(validateSearchOutput(typo2)).toBe(true);
+  });
+
+  it('v0.2 Phase 2B (zero-alias + isolated section_hint): boosts primary lore carriers over domains, supports entry_types filter, emits NO_SEARCH_MATCH diagnostics, and honors section_hint', async () => {
+    const clock = new VirtualClock(800_000);
+    const circuit = new SessionCircuitBreaker({ clock });
+
+    const transport = new MockTransport((req) => {
+      if (req.url.includes('/ys/api.php')) {
+        const q = new URL(req.url).searchParams.get('srsearch') ?? '';
+        if (q === '霜钟') {
+          return jsonResponse({
+            query: {
+              search: [
+                { title: '霜钟之顶', snippet: '祝圣秘境，掉落圣遗物。' },
+                { title: '霜钟馆藏', snippet: '收录三卷古书的书籍合集。' },
+                { title: '霜钟之匣', snippet: '遗落的任务道具。' },
+              ],
+            },
+          });
+        }
+        return jsonResponse({ query: { search: [] } });
+      }
+      return htmlResponse('Not found', 404);
+    });
+
+    const http = new CompliantHttpClient({ transport });
+    const engine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      circuitBreaker: circuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'zh',
+      clock,
+    });
+
+    // 1. Primary-source re-ranking demotes pure domain `霜钟之顶` below book & quest item
+    const ranked = await engine.search({
+      query: '霜钟',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(ranked.data?.results[0]?.title).toBe('霜钟馆藏');
+    expect(ranked.data?.results[1]?.title).toBe('霜钟之匣');
+    expect(ranked.data?.results[2]?.title).toBe('霜钟之顶');
+    expect(validateSearchOutput(ranked)).toBe(true);
+
+    // 2. `entry_types` filter narrows strictly to requested carrier type
+    const booksOnly = await engine.search({
+      query: '霜钟',
+      lang: 'zh',
+      entry_types: ['book'],
+      include_top_outline: false,
+    });
+    expect(booksOnly.data?.results.map((r) => r.title)).toEqual(['霜钟馆藏']);
+    expect(validateSearchOutput(booksOnly)).toBe(true);
+
+    // 3. Zero-hit search emits NO_SEARCH_MATCH warning and actionable zero_match_diagnostics
+    const zeroHit = await engine.search({
+      query: '霜钟',
+      lang: 'zh',
+      entry_types: ['weapon'],
+      include_top_outline: false,
+    });
+    expect(zeroHit.data?.results).toEqual([]);
+    expect(zeroHit.warnings.some((w) => w.code === 'NO_SEARCH_MATCH')).toBe(true);
+    expect(zeroHit.data?.zero_match_diagnostics?.checked_scope).toContain('entry_types=[weapon]');
+    expect(zeroHit.data?.zero_match_diagnostics?.suggestions.length).toBeGreaterThan(0);
+    expect(validateSearchOutput(zeroHit)).toBe(true);
+
+    // 4. Isolated synthetic `section_hint` mechanism test (single synthetic alias entry)
+    const sectionBlocks: string[] = [];
+    for (let i = 1; i <= 14; i++) {
+      const h3 = i === 12 ? '沙尔·北境钟塔' : `子地标${i}`;
+      sectionBlocks.push(
+        `<h2><span class="mw-headline" id="区_${i}">区 ${i}</span></h2><p>简述。</p>` +
+          `<h3><span class="mw-headline" id="${h3}">${h3}</span></h3><p>${h3}记录。</p>`,
+      );
+    }
+    const regionHtml = `<script>RLCONF={"wgTitle":"北境·地理","wgCategories":["地点"],"wgRevisionId":505};</script><div class="mw-parser-output"><p>总览。</p>${sectionBlocks.join('')}</div>`;
+    const hintTransport = new MockTransport((req) => {
+      if (req.url.endsWith(`/ys/${encodeURIComponent('北境·地理')}`)) {
+        return htmlResponse(regionHtml, 200);
+      }
+      return htmlResponse('Not found', 404);
+    });
+    const hintHttp = new CompliantHttpClient({ transport: hintTransport });
+    const hintEngine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: hintHttp, circuitBreaker: circuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: hintHttp, circuitBreaker: circuit, clock }),
+      circuitBreaker: circuit,
+      aliasRegistry: AliasRegistry.fromEntries([
+        {
+          canonical_zh: '北境·地理',
+          canonical_en: 'Northspire Region',
+          section_hint: '沙尔·北境钟塔',
+          variants: ['北境钟塔古国'],
+        },
+      ]),
+      configuredSources: 'zh',
+      clock,
+    });
+
+    const hintRes = await hintEngine.search({
+      query: '北境钟塔古国',
+      lang: 'zh',
+      include_top_outline: true,
+    });
+    expect(hintRes.data?.alias_matched?.section_hint).toBe('沙尔·北境钟塔');
+    expect(hintRes.data?.bilingual_anchor?.section_hint).toBe('沙尔·北境钟塔');
+    expect(hintRes.data?.search_scope).toBe('alias_redirect');
+    expect(
+      hintRes.data?.top_entry_preview?.sections.some(
+        (s) => s.heading === '沙尔·北境钟塔',
+      ),
+    ).toBe(true);
+    expect(hintRes.data?.top_entry_preview?.sections_truncated).toBe(true);
+    expect(validateSearchOutput(hintRes)).toBe(true);
   });
 });
