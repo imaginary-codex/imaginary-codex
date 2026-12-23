@@ -69,7 +69,7 @@ export function buildHonestUserAgent(
 
 /**
  * Runtime compliance assertion invoked before every outbound request.
- * Enforces honest custom User-Agent, zero browser UA spoofing, and zero Referer/spoofed headers.
+ * Enforces honest custom User-Agent, no browser UA spoofing, and no forged request headers.
  */
 export function assertCompliantHeaders(headers: Record<string, string>): void {
   let ua: string | undefined;
@@ -229,7 +229,7 @@ export interface CompliantHttpClientOptions {
 
 /**
  * Unified outbound HTTP client enforcing project request etiquette:
- * honest custom User-Agent, zero Referer/spoofed headers, and MediaWiki maxlag=5.
+ * honest custom User-Agent, no forged request headers, and MediaWiki maxlag=5.
  */
 export class CompliantHttpClient {
   public readonly userAgent: string;

@@ -484,10 +484,14 @@ export function extractFandomChangeHistory($: CheerioAPI): {
 }
 
 const BWIKI_CHANGE_HISTORY_HEADING_PATTERN =
-  /^(?:更新记录|版本记录|实装记录|文本修改|修改记录|历史版本)$/;
+  /^(?:更新记录|版本记录|实装记录|文本修改|修改记录|历史版本|更新日志|历史变更|版本沿革|\d+\.\d+(?:\.\d+)?版本(?:改动|更新|调整))$/;
+
+const BWIKI_VERSIONED_CHANGE_HEADING_PATTERN =
+  /^(\d+\.\d+(?:\.\d+)?)版本(?:改动|更新|调整)$/;
 
 /**
- * Extracts explicit BWIKI version-history sections (`更新记录` / `版本记录` / `实装记录` / `文本修改`)
+ * Extracts explicit BWIKI version-history sections (`更新记录` / `版本记录` / `实装记录` /
+ * `文本修改` / `更新日志` / `历史变更` / `版本沿革` / `X.Y版本改动`)
  * without synthesizing entries from single infobox `实装版本` rows.
  */
 export function extractBwikiChangeHistory($: CheerioAPI): {
@@ -497,7 +501,7 @@ export function extractBwikiChangeHistory($: CheerioAPI): {
   const items: ChangeHistoryItem[] = [];
   const seen = new Set<string>();
 
-  const pushEntry = (rawLine: string) => {
+  const pushEntry = (rawLine: string, defaultVersion: string | null) => {
     const cleaned = normalizeInlineText(rawLine);
     if (!cleaned) {
       return;
@@ -505,17 +509,18 @@ export function extractBwikiChangeHistory($: CheerioAPI): {
     const verMatch = cleaned.match(
       /(?:Version\s+|v\.?\s*|版本\s*)?(\d+\.\d+(?:\.\d+)?)(?:\s*版本)?/i,
     );
-    if (!verMatch || !verMatch[1]) {
+    const version = verMatch?.[1] ?? defaultVersion;
+    if (!version) {
       return;
     }
-    const version = verMatch[1];
-    const summary =
-      cleaned
-        .replace(
-          /^(?:Version\s+|v\.?\s*|版本\s*)?\d+\.\d+(?:\.\d+)?(?:\s*版本)?\s*[-–—:：]?\s*/i,
-          '',
-        )
-        .trim() || cleaned;
+    const summary = verMatch?.[1]
+      ? cleaned
+          .replace(
+            /^(?:Version\s+|v\.?\s*|版本\s*)?\d+\.\d+(?:\.\d+)?(?:\s*版本)?\s*[-–—:：]?\s*/i,
+            '',
+          )
+          .trim() || cleaned
+      : cleaned;
 
     const key = `${version}::${summary}`;
     if (!seen.has(key)) {
@@ -532,6 +537,11 @@ export function extractBwikiChangeHistory($: CheerioAPI): {
     if (!BWIKI_CHANGE_HISTORY_HEADING_PATTERN.test(headingText)) {
       return;
     }
+
+    const headingVersionMatch = headingText.match(
+      BWIKI_VERSIONED_CHANGE_HEADING_PATTERN,
+    );
+    const defaultVersion = headingVersionMatch?.[1] ?? null;
 
     const headingLevel = headingEl.prop('tagName')?.toLowerCase() === 'h3' ? 3 : 2;
     const startNode = headingEl.parent().hasClass('mw-heading')
@@ -560,7 +570,7 @@ export function extractBwikiChangeHistory($: CheerioAPI): {
       const listItems = cursor.find('li');
       const tableRows = cursor.find('tr');
       if (listItems.length > 0) {
-        listItems.each((_i, li) => pushEntry($(li).text()));
+        listItems.each((_i, li) => pushEntry($(li).text(), defaultVersion));
       } else if (tableRows.length > 0) {
         tableRows.each((_i, tr) => {
           const cells = $(tr).children('th, td');
@@ -572,13 +582,13 @@ export function extractBwikiChangeHistory($: CheerioAPI): {
               .map((c) => normalizeInlineText($(c).text()))
               .filter(Boolean)
               .join(' ');
-            pushEntry(`${first} ${rest}`.trim());
+            pushEntry(`${first} ${rest}`.trim(), defaultVersion);
           } else {
-            pushEntry($(tr).text());
+            pushEntry($(tr).text(), defaultVersion);
           }
         });
       } else {
-        pushEntry(cursor.text());
+        pushEntry(cursor.text(), defaultVersion);
       }
       cursor = cursor.next();
     }

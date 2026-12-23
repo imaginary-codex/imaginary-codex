@@ -197,8 +197,8 @@ function stripSnippetHtml(raw: string): string {
 
 /**
  * Fandom Genshin Impact Wiki adapter (`/api.php`).
- * Enforces 5s fast-fail timeout, polite single-concurrency rate limiting,
- * honest User-Agent with zero Referer, and session-level circuit breaker cooldown.
+ * Enforces fast-fail timeout (default 6.5s), polite single-concurrency rate limiting,
+ * honest custom User-Agent, and session-level circuit breaker cooldown.
  */
 export class FandomProvider implements LoreProvider {
   public readonly sourceSite = 'fandom' as const;

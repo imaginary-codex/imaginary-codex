@@ -113,11 +113,12 @@ function cleanBwikiSearchSnippet(raw: string): string {
 
 /**
  * Dual-track BWIKI Genshin Impact Wiki adapter (`wiki.biligame.com/ys`):
- * - Page reads: `GET /ys/<Title>` Varnish CDN HTML strictly gated by main-namespace
- *   path whitelist (`validateBwikiPageUrl`), honest UA, zero Referer.
- * - API search: `/ys/api.php` gated by G1 locked token bucket (`burst=2`, `1 token/6s`,
- *   hard floor `>= 5s`, `minSpacing=1s`, `maxConcurrency=1`), zero retry on 567/429
- *   with immediate 180s session cooldown (`bwiki_api` isolated from `bwiki_page`).
+ * - Page reads: `GET /ys/<Title>` cached HTML strictly gated by the main-namespace
+ *   path whitelist (`validateBwikiPageUrl`) and polite request headers.
+ * - API search: `/ys/api.php` gated by the token bucket (`burst=2`, `1 token/6s`,
+ *   hard floor `>= 5s`, `minSpacing=1s`, `maxConcurrency=1`), entering a 180s
+ *   session cooldown without retries on rate-limit or access-denied responses
+ *   (`bwiki_api` isolated from `bwiki_page`).
  */
 export class BwikiProvider implements LoreProvider {
   public readonly sourceSite = 'bwiki' as const;

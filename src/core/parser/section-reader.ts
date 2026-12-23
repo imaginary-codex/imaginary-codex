@@ -32,7 +32,7 @@ const MAX_SINGLE_LINE_CHARS_FOR_WINDOW = 420;
 const ENVELOPE_OVERHEAD_RESERVE_BYTES = 420;
 
 const SHORT_ENTRY_NON_BODY_HEADING_PATTERN =
-  /^(?:gallery|other languages|references|navigation|external links?|video guides?|soundtracks?|change history|see also|trivia|notes?|how to obtain|obtain|availability|画廊|图集|多语言|其他语言|参考资料|参考文献|参考|导航|实装记录|更新记录|版本记录|相关词条|注记|注释|彩蛋|杂谈|花絮|琐事|琐闻|备注|获取|获取方式|获取途径|基本信息|基础信息|属性|详细面板|突破材料|推荐角色|目录)$/i;
+  /^(?:gallery|other languages|references|navigation|external links?|video guides?|soundtracks?|change history|see also|trivia|notes?|how to obtain|obtain|availability|画廊|图集|多语言|其他语言|参考资料|参考文献|参考|导航|实装记录|更新记录|版本记录|更新日志|历史变更|版本沿革|文本修改|修改记录|历史版本|\d+\.\d+(?:\.\d+)?版本(?:改动|更新|调整)|相关词条|注记|注释|彩蛋|杂谈|花絮|琐事|琐闻|备注|获取|获取方式|获取途径|基本信息|基础信息|属性|详细面板|突破材料|推荐角色|目录)$/i;
 
 interface CursorPayload {
   v: 1;

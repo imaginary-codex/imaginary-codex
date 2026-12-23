@@ -873,4 +873,76 @@ describe('Phase 2A: DOM sanitization, unified H2/H3 parsing, citations & conserv
     expect(fandomGroupedCh.change_history[2]?.category).toBe('release');
     expect(JSON.stringify(fandomGroupedCh.change_history)).not.toContain('Edit History');
   });
+
+  it('v0.2 Phase 4 P2: extracts BWIKI version-prefixed Change History headings (e.g. 5.7版本改动) and 更新日志/历史变更/版本沿革 without ever mislabeling them as L1', () => {
+    const bwikiVersionedBook = parseWikiPage(
+      makeRawPage({
+        source_site: 'bwiki',
+        title: '虚构典籍卷册',
+        url: 'https://wiki.biligame.com/ys/%E8%99%9A%E6%9E%84%E5%85%B8%E7%B1%8D%E5%8D%B7%E5%86%8C',
+        categories: ['书籍'],
+        html: `<div class="mw-parser-output">
+          <p>虚构典籍简介。</p>
+          <h2><span class="mw-headline" id="第一卷">第一卷</span></h2>
+          <p>晨星初升之时，守夜人记下第一道誓言。</p>
+          <h2><span class="mw-headline" id="5.7版本改动">5.7版本改动</span></h2>
+          <ul>
+            <li>修改了部分描述文本中的古称表述。</li>
+          </ul>
+          <h2><span class="mw-headline" id="更新日志">更新日志</span></h2>
+          <ul>
+            <li>4.2版本：新增剧情补充段落。</li>
+          </ul>
+          <h2><span class="mw-headline" id="历史变更">历史变更</span></h2>
+          <ul>
+            <li>3.5版本：修正了卷尾错字。</li>
+          </ul>
+          <h2><span class="mw-headline" id="版本沿革">版本沿革</span></h2>
+          <ul>
+            <li>2.4版本：典籍正式实装。</li>
+          </ul>
+        </div>`,
+      }),
+    );
+
+    expect(bwikiVersionedBook.game_version).toBe('2.4');
+    expect(bwikiVersionedBook.has_change_history).toBe(true);
+    expect(bwikiVersionedBook.change_history).toEqual([
+      {
+        version: '5.7',
+        summary: '修改了部分描述文本中的古称表述。',
+        category: 'text_revision',
+        numeric_version: [5, 7],
+      },
+      {
+        version: '4.2',
+        summary: '新增剧情补充段落。',
+        category: 'lore_update',
+        numeric_version: [4, 2],
+      },
+      {
+        version: '3.5',
+        summary: '修正了卷尾错字。',
+        category: 'other',
+        numeric_version: [3, 5],
+      },
+      {
+        version: '2.4',
+        summary: '典籍正式实装。',
+        category: 'release',
+        numeric_version: [2, 4],
+      },
+    ]);
+
+    // Real book volume remains L1 while ALL Change History headings are strictly wiki_notes_trivia (0% L1 mislabel)
+    expect(
+      bwikiVersionedBook.sections.find((s) => s.heading === '第一卷')?.provenance,
+    ).toBe('ingame_text_transcribed');
+    for (const h of ['5.7版本改动', '更新日志', '历史变更', '版本沿革']) {
+      expect(
+        bwikiVersionedBook.sections.find((s) => s.heading === h)?.provenance,
+        `${h} must be wiki_notes_trivia`,
+      ).toBe('wiki_notes_trivia');
+    }
+  });
 });

@@ -102,6 +102,14 @@ function buildMemoryKey(
   return `${schemaVersion}:${namespace}:${key}`;
 }
 
+function cloneCacheValue<T>(value: T): T {
+  try {
+    return structuredClone(value);
+  } catch {
+    return JSON.parse(JSON.stringify(value)) as T;
+  }
+}
+
 /**
  * Pure-file JSON TTL disk cache with versioned keys, lightweight in-memory disk index
  * (eliminating O(N) full-directory JSON.parse write amplification), LRU byte-cap eviction,
@@ -116,6 +124,7 @@ export class FileJsonCache {
 
   private readonly clock: Clock;
   private diskIndex: Map<string, DiskIndexEntry> | null = null;
+  private diskIndexPromise: Promise<Map<string, DiskIndexEntry>> | null = null;
   private diskIndexedBytes = 0;
   private writesSinceSweep = 0;
   private diskScanCount = 0;
@@ -223,7 +232,7 @@ export class FileJsonCache {
       lastAccessedAt: now,
       expiresAt: now + ttlSeconds * 1000,
       ttlSeconds,
-      value,
+      value: cloneCacheValue(value),
     });
     this.memoryTotalBytes += bytes;
 
@@ -275,7 +284,7 @@ export class FileJsonCache {
     }
     entry.lastAccessedAt = now;
     return {
-      value: entry.value as T,
+      value: cloneCacheValue(entry.value as T),
       fetchedAt: new Date(entry.createdAt).toISOString(),
       ttlSeconds: entry.ttlSeconds,
       createdAt: entry.createdAt,
@@ -287,70 +296,80 @@ export class FileJsonCache {
     if (this.diskIndex !== null) {
       return this.diskIndex;
     }
-
-    this.diskScanCount += 1;
-    const index = new Map<string, DiskIndexEntry>();
-    let totalBytes = 0;
-
-    for (const ns of ALL_NAMESPACES) {
-      const nsDir = path.join(this.cacheDir, ns);
-      let files: string[];
-      try {
-        files = await fs.readdir(nsDir);
-      } catch {
-        continue;
-      }
-
-      for (const file of files) {
-        if (!file.endsWith('.json')) {
-          continue;
-        }
-        const fullPath = path.join(nsDir, file);
-        try {
-          const stat = await fs.stat(fullPath);
-          let lastAccessedAt = stat.mtimeMs;
-          let expiresAt = 0;
-          let invalid = false;
-
-          try {
-            const raw = await fs.readFile(fullPath, 'utf8');
-            const parsed = JSON.parse(raw) as Partial<
-              StoredCacheEnvelope<unknown>
-            >;
-            if (
-              parsed.version !== 2 ||
-              parsed.schemaVersion !== this.schemaVersion ||
-              typeof parsed.expiresAt !== 'number'
-            ) {
-              invalid = true;
-            } else {
-              expiresAt = parsed.expiresAt;
-              if (typeof parsed.lastAccessedAt === 'number') {
-                lastAccessedAt = parsed.lastAccessedAt;
-              }
-            }
-          } catch {
-            invalid = true;
-          }
-
-          index.set(fullPath, {
-            filePath: fullPath,
-            namespace: ns,
-            bytes: stat.size,
-            lastAccessedAt,
-            expiresAt,
-            invalid,
-          });
-          totalBytes += stat.size;
-        } catch {
-          // Skip files removed concurrently
-        }
-      }
+    if (this.diskIndexPromise !== null) {
+      return this.diskIndexPromise;
     }
 
-    this.diskIndex = index;
-    this.diskIndexedBytes = totalBytes;
-    return index;
+    const scanPromise = (async () => {
+      this.diskScanCount += 1;
+      const index = new Map<string, DiskIndexEntry>();
+      let totalBytes = 0;
+
+      for (const ns of ALL_NAMESPACES) {
+        const nsDir = path.join(this.cacheDir, ns);
+        let files: string[];
+        try {
+          files = await fs.readdir(nsDir);
+        } catch {
+          continue;
+        }
+
+        for (const file of files) {
+          if (!file.endsWith('.json')) {
+            continue;
+          }
+          const fullPath = path.join(nsDir, file);
+          try {
+            const stat = await fs.stat(fullPath);
+            let lastAccessedAt = stat.mtimeMs;
+            let expiresAt = 0;
+            let invalid = false;
+
+            try {
+              const raw = await fs.readFile(fullPath, 'utf8');
+              const parsed = JSON.parse(raw) as Partial<
+                StoredCacheEnvelope<unknown>
+              >;
+              if (
+                parsed.version !== 2 ||
+                parsed.schemaVersion !== this.schemaVersion ||
+                typeof parsed.expiresAt !== 'number'
+              ) {
+                invalid = true;
+              } else {
+                expiresAt = parsed.expiresAt;
+                if (typeof parsed.lastAccessedAt === 'number') {
+                  lastAccessedAt = parsed.lastAccessedAt;
+                }
+              }
+            } catch {
+              invalid = true;
+            }
+
+            index.set(fullPath, {
+              filePath: fullPath,
+              namespace: ns,
+              bytes: stat.size,
+              lastAccessedAt,
+              expiresAt,
+              invalid,
+            });
+            totalBytes += stat.size;
+          } catch {
+            // Skip files removed concurrently
+          }
+        }
+      }
+
+      this.diskIndex = index;
+      this.diskIndexedBytes = totalBytes;
+      return index;
+    })().finally(() => {
+      this.diskIndexPromise = null;
+    });
+
+    this.diskIndexPromise = scanPromise;
+    return scanPromise;
   }
 
   private async evictDiskIfNeeded(): Promise<void> {
@@ -413,7 +432,11 @@ export class FileJsonCache {
     let raw: string;
     try {
       raw = await fs.readFile(filePath, 'utf8');
-    } catch {
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        this.removeFromDiskIndex(filePath);
+      }
       return null;
     }
 
@@ -616,6 +639,10 @@ export class FileJsonCache {
   }
 
   public async clear(): Promise<FileCacheClearResult> {
+    if (this.diskIndexPromise !== null) {
+      await this.diskIndexPromise.catch(() => undefined);
+    }
+
     let removedEntries = 0;
     let freedBytes = 0;
 
@@ -628,8 +655,9 @@ export class FileJsonCache {
       this.memoryTotalBytes = 0;
     }
 
-    if (!this.disabled && !this.memoryFallbackActive) {
-      // Scan namespaces directly so legacy/corrupted files are also cleaned up
+    if (!this.disabled) {
+      // Best-effort disk cleanup even if memoryFallbackActive was tripped mid-session,
+      // so previously written disk entries are also removed when permissions allow.
       for (const ns of ALL_NAMESPACES) {
         const nsDir = path.join(this.cacheDir, ns);
         let files: string[];
@@ -649,7 +677,7 @@ export class FileJsonCache {
             removedEntries += 1;
             freedBytes += stat.size;
           } catch {
-            // Ignore missing
+            // Ignore missing or read-only entries
           }
         }
       }

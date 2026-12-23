@@ -18,12 +18,31 @@ import {
 } from '../src/core/contracts/v1.js';
 import {
   validateFindLoreRelationsInput,
+  validateGetEntryOutlineInput,
   validateReadEntrySectionsInput,
+  validateSearchLoreInput,
 } from '../src/core/contracts/validators.js';
+import { DEFAULT_PACKAGE_VERSION } from '../src/core/http/http-client.js';
 import { getToolDefinitions } from '../src/mcp/server.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SCHEMAS_V1_DIR = path.resolve(__dirname, '../schemas/v1');
+const REPO_ROOT = path.resolve(__dirname, '..');
+const SCHEMAS_V1_DIR = path.resolve(REPO_ROOT, 'schemas/v1');
+const SRC_DIR = path.resolve(REPO_ROOT, 'src');
+const SKILL_MD_PATH = path.resolve(REPO_ROOT, 'skills/lore-research/SKILL.md');
+
+function collectTsFiles(dir: string): string[] {
+  const results: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectTsFiles(full));
+    } else if (entry.isFile() && entry.name.endsWith('.ts')) {
+      results.push(full);
+    }
+  }
+  return results;
+}
 
 function loadJson(filename: string): Record<string, unknown> {
   return JSON.parse(
@@ -368,37 +387,235 @@ describe('schemas/v1 JSON Schema validation & contract alignment', () => {
       expect(readme, `schemas/v1/README.md missing ${file}`).toContain(file);
     }
 
-    // Verify new v0.2 Zod validators accept valid inputs and reject invalid ones
-    expect(
-      validateFindLoreRelationsInput({
-        entity: '虚构密印',
-        co_entity: '虚构结社',
-        entry_types: ['book', 'quest'],
-        limit: 10,
-      }).ok,
-    ).toBe(true);
-    expect(validateFindLoreRelationsInput({ entity: '' }).ok).toBe(false);
-    expect(
-      validateReadEntrySectionsInput({
-        title: '虚构古籍',
-        source: 'bwiki',
-        section_headings: ['卷一'],
-        include_internal_links: false,
-        max_bytes: 15360,
-      }).ok,
-    ).toBe(true);
+    // Verify package.json version stays synced with DEFAULT_PACKAGE_VERSION and ships skills/
+    const pkg = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'),
+    ) as { version: string; files: string[] };
+    expect(DEFAULT_PACKAGE_VERSION).toBe(pkg.version);
+    expect(pkg.files).toContain('skills');
   });
 
-  it('rejects public schema files containing internal risk or non-public vocabulary', () => {
-    const forbiddenTokens = ['edgeone', '567', 'referer', 'bypass', '内鬼'];
+  it('enforces real compiled Ajv vs Zod parity across all 4 *.input.schema.json files (max_tokens [500,6000], entry_types uniqueItems, strict fields)', () => {
+    const ajv = createValidator();
+    const ajvSearch = ajv.compile(loadJson('search-lore.input.schema.json'));
+    const ajvOutline = ajv.compile(loadJson('get-entry-outline.input.schema.json'));
+    const ajvRead = ajv.compile(loadJson('read-entry-sections.input.schema.json'));
+    const ajvRelations = ajv.compile(
+      loadJson('find-lore-relations.input.schema.json'),
+    );
+
+    const searchCases: Array<{ payload: unknown; expected: boolean }> = [
+      { payload: { query: '虚构古籍' }, expected: true },
+      {
+        payload: {
+          query: '虚构古籍',
+          lang: 'both',
+          limit: 15,
+          include_top_outline: false,
+          entry_types: ['book', 'item'],
+        },
+        expected: true,
+      },
+      { payload: { query: '' }, expected: false },
+      { payload: { query: '虚构古籍', limit: 0 }, expected: false },
+      { payload: { query: '虚构古籍', limit: 16 }, expected: false },
+      {
+        payload: { query: '虚构古籍', entry_types: ['book', 'book'] },
+        expected: false,
+      },
+      { payload: { query: '虚构古籍', extra: true }, expected: false },
+    ];
+    for (const tc of searchCases) {
+      expect(ajvSearch(tc.payload), JSON.stringify(tc.payload)).toBe(tc.expected);
+      expect(
+        validateSearchLoreInput(tc.payload).ok,
+        JSON.stringify(tc.payload),
+      ).toBe(tc.expected);
+    }
+
+    const outlineCases: Array<{ payload: unknown; expected: boolean }> = [
+      { payload: { title: '虚构古籍', source: 'bwiki' }, expected: true },
+      {
+        payload: {
+          title: 'Synthetic Chronicle',
+          source: 'fandom',
+          include_cross_lang: false,
+          filter_keyword: 'Volume',
+          include_h3: true,
+        },
+        expected: true,
+      },
+      { payload: { title: '虚构古籍', source: 'zh' }, expected: false },
+      { payload: { title: '', source: 'bwiki' }, expected: false },
+      {
+        payload: { title: '虚构古籍', source: 'bwiki', unknown_flag: 1 },
+        expected: false,
+      },
+    ];
+    for (const tc of outlineCases) {
+      expect(ajvOutline(tc.payload), JSON.stringify(tc.payload)).toBe(tc.expected);
+      expect(
+        validateGetEntryOutlineInput(tc.payload).ok,
+        JSON.stringify(tc.payload),
+      ).toBe(tc.expected);
+    }
+
+    const readCases: Array<{ payload: unknown; expected: boolean }> = [
+      {
+        payload: {
+          title: '虚构古籍',
+          source: 'bwiki',
+          section_headings: ['卷一'],
+          max_tokens: 500,
+          max_bytes: 2048,
+          include_internal_links: false,
+          auto_expand_short_entry: true,
+        },
+        expected: true,
+      },
+      {
+        payload: {
+          title: '虚构古籍',
+          source: 'fandom',
+          section_ids: ['s1'],
+          max_tokens: 6000,
+          max_bytes: 24576,
+        },
+        expected: true,
+      },
+      {
+        payload: {
+          title: '虚构古籍',
+          source: 'bwiki',
+          section_ids: ['s1'],
+          max_tokens: 499,
+        },
+        expected: false,
+      },
+      {
+        payload: {
+          title: '虚构古籍',
+          source: 'bwiki',
+          section_ids: ['s1'],
+          max_tokens: 6001,
+        },
+        expected: false,
+      },
+      {
+        payload: {
+          title: '虚构古籍',
+          source: 'bwiki',
+          section_ids: ['s1'],
+          max_bytes: 1024,
+        },
+        expected: false,
+      },
+      {
+        payload: {
+          title: '虚构古籍',
+          source: 'bwiki',
+          section_ids: ['s1'],
+          extra: 'nope',
+        },
+        expected: false,
+      },
+    ];
+    for (const tc of readCases) {
+      expect(ajvRead(tc.payload), JSON.stringify(tc.payload)).toBe(tc.expected);
+      expect(
+        validateReadEntrySectionsInput(tc.payload).ok,
+        JSON.stringify(tc.payload),
+      ).toBe(tc.expected);
+    }
+
+    const relationsCases: Array<{ payload: unknown; expected: boolean }> = [
+      {
+        payload: {
+          entity: '虚构密印',
+          co_entity: '虚构结社',
+          lang: 'both',
+          entry_types: ['book', 'item'],
+          limit: 20,
+        },
+        expected: true,
+      },
+      { payload: { entity: '虚构密印' }, expected: true },
+      { payload: { entity: '' }, expected: false },
+      {
+        payload: { entity: '虚构密印', entry_types: ['book', 'book'] },
+        expected: false,
+      },
+      { payload: { entity: '虚构密印', limit: 21 }, expected: false },
+      { payload: { entity: '虚构密印', source: 'bwiki' }, expected: false },
+    ];
+    for (const tc of relationsCases) {
+      expect(ajvRelations(tc.payload), JSON.stringify(tc.payload)).toBe(
+        tc.expected,
+      );
+      expect(
+        validateFindLoreRelationsInput(tc.payload).ok,
+        JSON.stringify(tc.payload),
+      ).toBe(tc.expected);
+    }
+  });
+
+  it('rejects internal risk or non-public vocabulary across schemas/v1, skills/lore-research/SKILL.md, and src/**/*.ts JSDoc comments', () => {
+    const schemaForbiddenTokens = [
+      'edgeone',
+      '567',
+      'referer',
+      'bypass',
+      '内鬼',
+      '风控',
+      '对抗',
+    ];
     for (const file of [...schemaFiles, 'README.md']) {
       const content = fs
         .readFileSync(path.join(SCHEMAS_V1_DIR, file), 'utf8')
         .toLowerCase();
-      for (const token of forbiddenTokens) {
+      for (const token of schemaForbiddenTokens) {
         expect(content, `${file} leaked forbidden token ${token}`).not.toContain(
           token,
         );
+      }
+    }
+
+    // Verify skills/lore-research/SKILL.md exists, has valid frontmatter, and is strictly product-pure
+    expect(fs.existsSync(SKILL_MD_PATH)).toBe(true);
+    const skillRaw = fs.readFileSync(SKILL_MD_PATH, 'utf8');
+    expect(skillRaw).toMatch(/^---\r?\nname:\s*lore-research\r?\n/);
+    const skillLower = skillRaw.toLowerCase();
+    for (const token of [...schemaForbiddenTokens, 'waf']) {
+      expect(
+        skillLower,
+        `skills/lore-research/SKILL.md leaked forbidden token ${token}`,
+      ).not.toContain(token);
+    }
+    // Player-facing template block inside SKILL.md must not emit raw technical enums
+    const templateMatch = skillRaw.match(/```markdown[\s\S]*?```/);
+    expect(templateMatch).not.toBeNull();
+    const templateBlock = templateMatch![0];
+    for (const rawEnum of [
+      'ingame_text_transcribed',
+      'wiki_editorial',
+      'wiki_notes_trivia',
+      'section_ids',
+    ]) {
+      expect(templateBlock).not.toContain(rawEnum);
+    }
+
+    // Verify exported JSDoc comments across src/**/*.ts stay product-pure
+    const jsdocForbiddenPattern =
+      /(?:edgeone|\b567\b|\bwaf\b|referer|bypass|内鬼|风控|对抗)/i;
+    for (const tsFile of collectTsFiles(SRC_DIR)) {
+      const source = fs.readFileSync(tsFile, 'utf8');
+      const relPath = path.relative(REPO_ROOT, tsFile);
+      const jsdocs = source.match(/\/\*\*[\s\S]*?\*\//g) ?? [];
+      for (const block of jsdocs) {
+        expect(
+          block,
+          `${relPath} JSDoc leaked internal vocabulary: ${block.slice(0, 120)}`,
+        ).not.toMatch(jsdocForbiddenPattern);
       }
     }
   });

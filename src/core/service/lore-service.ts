@@ -599,7 +599,7 @@ export class LoreService {
       lang,
       limit,
       top: includeTopOutline,
-      entryTypes: entryTypes ? [...entryTypes].sort() : null,
+      entryTypes: entryTypes ? Array.from(new Set(entryTypes)).sort() : null,
       sources: this.config.sources,
     });
 
@@ -939,7 +939,7 @@ export class LoreService {
         : null,
       lang,
       limit,
-      entryTypes: entryTypes ? [...entryTypes].sort() : null,
+      entryTypes: entryTypes ? Array.from(new Set(entryTypes)).sort() : null,
       sources: this.config.sources,
     });
 

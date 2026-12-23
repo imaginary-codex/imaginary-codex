@@ -11,6 +11,9 @@ const entryTypesSchema = z
   .array(z.enum(ENTRY_TYPES))
   .min(1)
   .max(8)
+  .refine((items) => new Set(items).size === items.length, {
+    message: 'entry_types must not contain duplicate values',
+  })
   .optional();
 
 export const searchLoreInputSchema = z
@@ -49,7 +52,7 @@ export const readEntrySectionsInputSchema = z
       .optional(),
     keyword: z.string().trim().min(1).max(100).optional(),
     cursor: z.string().trim().min(1).max(256).optional(),
-    max_tokens: z.number().int().min(1).optional(),
+    max_tokens: z.number().int().min(500).max(6000).optional(),
     include_citations: z.boolean().optional(),
     include_change_history: z.boolean().optional(),
     include_internal_links: z.boolean().optional(),

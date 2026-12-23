@@ -293,15 +293,33 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
     );
     expect(transport.requests).toHaveLength(1);
 
-    // Hard cap enforces applied_cap <= 6000 even if caller requests 99999
-    const capped = await service.readEntrySections({
+    // Aligned with read-entry-sections.input.schema.json: max_tokens must stay within [500, 6000]
+    const tooLargeTokens = await service.readEntrySections({
       title: 'Long Synthetic Quest',
       source: 'fandom',
       section_ids: ['s1'],
       max_tokens: 99_999,
     });
-    expect(validators.read(capped)).toBe(true);
-    expect(capped.data?.token_budget.applied_cap).toBe(6_000);
+    expect(validators.read(tooLargeTokens)).toBe(true);
+    expect(tooLargeTokens.error?.code).toBe('INVALID_INPUT');
+
+    const tooSmallTokens = await service.readEntrySections({
+      title: 'Long Synthetic Quest',
+      source: 'fandom',
+      section_ids: ['s1'],
+      max_tokens: 499,
+    });
+    expect(validators.read(tooSmallTokens)).toBe(true);
+    expect(tooSmallTokens.error?.code).toBe('INVALID_INPUT');
+
+    const maxCap = await service.readEntrySections({
+      title: 'Long Synthetic Quest',
+      source: 'fandom',
+      section_ids: ['s1'],
+      max_tokens: 6_000,
+    });
+    expect(validators.read(maxCap)).toBe(true);
+    expect(maxCap.data?.token_budget.applied_cap).toBe(6_000);
 
     // Keyword window mode jumps directly to turn 18 with surrounding context
     const kwRes = await service.readEntrySections({
@@ -477,14 +495,29 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
     expect(clearOut.join('\n')).toContain('Cleared 0 cached entries');
   });
 
-  it('keeps user-facing MCP instructions, tool descriptions, and prompts strictly product-pure', () => {
-    const forbiddenTokens = ['edgeone', '567', 'referer', 'bypass', '内鬼'];
+  it('keeps user-facing MCP instructions, tool descriptions, and prompts strictly product-pure and aligned with IMP-07/IMP-08', () => {
+    const forbiddenTokens = [
+      'edgeone',
+      '567',
+      'waf',
+      'referer',
+      'bypass',
+      '内鬼',
+      '风控',
+      '对抗',
+    ];
+    const deepPromptText =
+      renderBuiltinPrompt('lore_deep_research', { topic: 'Test' }).messages[0]!
+        .content.text;
+    const factCheckPromptText =
+      renderBuiltinPrompt('lore_fact_check', { claim: 'Test' }).messages[0]!
+        .content.text;
     const userFacingCorpus = [
       SERVER_INSTRUCTIONS,
       ...Object.values(TOOL_DESCRIPTIONS),
       ...BUILTIN_PROMPTS.map((p) => JSON.stringify(p)),
-      JSON.stringify(renderBuiltinPrompt('lore_deep_research', { topic: 'Test' })),
-      JSON.stringify(renderBuiltinPrompt('lore_fact_check', { claim: 'Test' })),
+      deepPromptText,
+      factCheckPromptText,
     ]
       .join('\n')
       .toLowerCase();
@@ -492,6 +525,24 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
     for (const token of forbiddenTokens) {
       expect(userFacingCorpus).not.toContain(token);
     }
+
+    // IMP-07: every tool description contrasts `source` (bwiki/fandom) vs `lang` (zh/en/both) in its opening sentence
+    for (const [toolName, desc] of Object.entries(TOOL_DESCRIPTIONS)) {
+      const firstSentence = desc.split(/\.\s+/)[0] ?? desc;
+      expect(firstSentence, `${toolName} opening sentence missing source`).toContain(
+        '`source`',
+      );
+      expect(firstSentence, `${toolName} opening sentence missing lang`).toContain(
+        '`lang`',
+      );
+    }
+
+    // IMP-08: SERVER_INSTRUCTIONS and both built-in prompts incorporate find_lore_relations & unread-never-cite
+    expect(SERVER_INSTRUCTIONS).toContain('find_lore_relations');
+    expect(SERVER_INSTRUCTIONS).toContain('did not actually read');
+    expect(deepPromptText).toContain('find_lore_relations');
+    expect(factCheckPromptText).toContain('find_lore_relations');
+    expect(factCheckPromptText).toContain('item');
   });
 
   it('Audit B3 & B5 regression: rejects malformed runtime inputs with INVALID_INPUT and strictly bounds oversized blocks under empty-H2 parents', async () => {

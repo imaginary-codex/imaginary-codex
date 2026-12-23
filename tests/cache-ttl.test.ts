@@ -222,4 +222,67 @@ describe('Phase 2C: Pure-file JSON TTL disk cache (cache-ttl.test.ts)', () => {
     expect(cleared.removedEntries).toBe(2);
     expect((await cache.stats()).entryCount).toBe(0);
   });
+
+  it('v0.2 Phase 4 P2: shares ensureDiskIndex() across concurrent callers, purges ENOENT phantom entries, clones memory-mode values, and best-effort clears pre-existing disk files after fallback', async () => {
+    const cacheDir = await makeTempCacheDir();
+    const clock = new VirtualClock(1_700_000_000_000);
+
+    // 1. Concurrent stats() + set() on a cold cache share a single initial disk scan
+    const concurrentCache = new FileJsonCache({ cacheDir, clock });
+    await Promise.all([
+      concurrentCache.stats(),
+      concurrentCache.stats(),
+      concurrentCache.set('pages', 'c-1', { v: 1 }, 3_600),
+      concurrentCache.set('pages', 'c-2', { v: 2 }, 3_600),
+    ]);
+    expect(concurrentCache.getDiskScanCount()).toBe(1);
+    expect((await concurrentCache.stats()).entryCount).toBe(2);
+
+    // 2. External deletion (ENOENT) on get() removes phantom entry from diskIndex
+    const pagesDir = path.join(cacheDir, 'pages');
+    const diskFiles = await fs.readdir(pagesDir);
+    expect(diskFiles).toHaveLength(2);
+    for (const f of diskFiles) {
+      await fs.unlink(path.join(pagesDir, f));
+    }
+    expect(await concurrentCache.get('pages', 'c-1')).toBeNull();
+    expect(await concurrentCache.get('pages', 'c-2')).toBeNull();
+    expect((await concurrentCache.stats()).entryCount).toBe(0);
+
+    // 3. Memory fallback clones both on write and on read (no shared in-place mutation)
+    const blockingParent = await makeTempCacheDir();
+    const blockingFile = path.join(blockingParent, 'file-as-dir');
+    await fs.writeFile(blockingFile, 'locked', 'utf8');
+    const memCache = new FileJsonCache({ cacheDir: blockingFile, clock });
+
+    const original = { nested: { tags: ['alpha'] } };
+    await memCache.set('pages', 'clone-key', original, 3_600);
+    original.nested.tags.push('mutated-after-set');
+
+    const read1 = await memCache.get<{ nested: { tags: string[] } }>(
+      'pages',
+      'clone-key',
+    );
+    expect(read1?.value.nested.tags).toEqual(['alpha']);
+    read1!.value.nested.tags.push('mutated-after-get');
+
+    const read2 = await memCache.get<{ nested: { tags: string[] } }>(
+      'pages',
+      'clone-key',
+    );
+    expect(read2?.value.nested.tags).toEqual(['alpha']);
+
+    // 4. Switching into memoryFallbackActive mid-session still best-effort cleans prior disk entries on clear()
+    const hybridDir = await makeTempCacheDir();
+    const hybridCache = new FileJsonCache({ cacheDir: hybridDir, clock });
+    await hybridCache.set('pages', 'disk-entry', { from: 'disk' }, 3_600);
+    // Block the `search` namespace directory with a regular file so a subsequent search write trips memoryFallbackActive
+    await fs.writeFile(path.join(hybridDir, 'search'), 'blocked-ns', 'utf8');
+    await hybridCache.set('search', 'mem-entry', { from: 'mem' }, 3_600);
+    expect(hybridCache.isMemoryFallbackActive()).toBe(true);
+
+    const cleared = await hybridCache.clear();
+    expect(cleared.removedEntries).toBe(2); // 1 in memory + 1 pre-existing on disk
+    expect(await fs.readdir(path.join(hybridDir, 'pages'))).toHaveLength(0);
+  });
 });
