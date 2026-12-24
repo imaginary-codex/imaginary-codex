@@ -26,6 +26,9 @@ export const HARD_MAX_BYTES_CAP = 24_576;
 
 export const SHORT_ENTRY_LEAD_MAX_TOKENS = 80;
 export const SHORT_ENTRY_TOTAL_MAX_TOKENS = 600;
+export const SHORT_ENTRY_CARRIER_LEAD_MAX_TOKENS = 160;
+export const SHORT_ENTRY_CARRIER_L1_MAX_TOKENS = 600;
+export const EMPTY_SHELL_LEAD_MAX_TOKENS = 60;
 
 const KEYWORD_CONTEXT_RADIUS_LINES = 3;
 const MAX_SINGLE_LINE_CHARS_FOR_WINDOW = 420;
@@ -482,18 +485,16 @@ function collectReferencedCitations(
 
 /**
  * Finds primary lore/description body section(s) on a short item/weapon/artifact entry
- * when the caller only requested `__lead__` (prevents missed `s1` lore text).
+ * when the caller only requested `__lead__` (prevents missed `s1`/`s4` lore text even when
+ * metadata tables like `Other Languages` or weapon ascension tables push total page tokens > 600).
  */
 function detectShortEntryBodySubsections(page: ParsedPage): ParsedSection[] {
-  if (
-    page.is_disambiguation ||
-    page.total_estimated_tokens >= SHORT_ENTRY_TOTAL_MAX_TOKENS
-  ) {
+  if (page.is_disambiguation) {
     return [];
   }
 
   const lead = page.sections.find((s) => s.section_id === '__lead__');
-  if (!lead || lead.estimated_tokens >= SHORT_ENTRY_LEAD_MAX_TOKENS) {
+  if (!lead) {
     return [];
   }
 
@@ -510,6 +511,33 @@ function detectShortEntryBodySubsections(page: ParsedPage): ParsedSection[] {
   const l1Candidates = candidates.filter(
     (s) => s.provenance === 'ingame_text_transcribed',
   );
+
+  // 1. Primary lore carrier pages (item/weapon/artifact): ignore metadata/stats bloat
+  // and auto-include compact L1 description/story sections when lead is concise (<160 tok).
+  if (
+    (page.page_type === 'item' ||
+      page.page_type === 'weapon' ||
+      page.page_type === 'artifact') &&
+    lead.estimated_tokens < SHORT_ENTRY_CARRIER_LEAD_MAX_TOKENS &&
+    l1Candidates.length > 0
+  ) {
+    const l1Tokens = l1Candidates.reduce((sum, s) => sum + s.estimated_tokens, 0);
+    if (l1Tokens <= SHORT_ENTRY_CARRIER_L1_MAX_TOKENS) {
+      return l1Candidates;
+    }
+  }
+
+  // 2. Generic short entries: measure body sections (excluding metadata/navigation headings)
+  const substantiveTokens =
+    lead.estimated_tokens +
+    candidates.reduce((sum, s) => sum + s.estimated_tokens, 0);
+  if (
+    lead.estimated_tokens >= SHORT_ENTRY_LEAD_MAX_TOKENS ||
+    substantiveTokens >= SHORT_ENTRY_TOTAL_MAX_TOKENS
+  ) {
+    return [];
+  }
+
   if (l1Candidates.length > 0) {
     return l1Candidates;
   }
@@ -838,6 +866,33 @@ export function readParsedEntrySections(
           source: page.source_site,
           message: shortEntryHint,
         });
+      } else if (!page.is_disambiguation && page.sections.length > 1) {
+        // Empty-shell lead fallback (e.g. BWIKI editorial copyright notice or multi-piece artifact lead):
+        // surface available substantive section IDs/headings so callers don't guess blind keywords.
+        const leadSec = page.sections.find((s) => s.section_id === '__lead__');
+        if (leadSec && leadSec.estimated_tokens < EMPTY_SHELL_LEAD_MAX_TOKENS) {
+          const substantiveSections = page.sections.filter(
+            (s) =>
+              s.section_id !== '__lead__' &&
+              !SHORT_ENTRY_NON_BODY_HEADING_PATTERN.test(s.heading.trim()),
+          );
+          const hintPool =
+            substantiveSections.length > 0
+              ? substantiveSections
+              : page.sections.filter((s) => s.section_id !== '__lead__');
+          if (hintPool.length > 0) {
+            const availableSample = hintPool
+              .slice(0, 6)
+              .map((s) => `${s.section_id}:${s.heading}`)
+              .join(', ');
+            shortEntryHint = `Lead section is a brief stub (${leadSec.estimated_tokens} tokens); main content resides in subsections: ${availableSample}. Read those sections via section_ids or section_headings.`;
+            warnings.push({
+              code: 'SHORT_ENTRY_BODY_IN_SUBSECTION',
+              source: page.source_site,
+              message: shortEntryHint,
+            });
+          }
+        }
       }
     }
 

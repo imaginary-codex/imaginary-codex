@@ -15,7 +15,9 @@ import {
 } from '../core/http/http-client.js';
 import {
   createBwikiApiRateLimiter,
+  createBwikiHostRateLimiter,
   createBwikiPageRateLimiter,
+  RateLimitQueueOverflowError,
   type TokenBucketRateLimiter,
 } from '../core/http/token-bucket.js';
 import {
@@ -89,6 +91,7 @@ export interface BwikiProviderOptions {
   circuitBreaker: SessionCircuitBreaker;
   apiRateLimiter?: TokenBucketRateLimiter;
   pageRateLimiter?: TokenBucketRateLimiter;
+  hostRateLimiter?: TokenBucketRateLimiter;
   apiRefillIntervalMs?: number;
   pageTimeoutMs?: number;
   apiTimeoutMs?: number;
@@ -128,6 +131,7 @@ export class BwikiProvider implements LoreProvider {
   private readonly circuitBreaker: SessionCircuitBreaker;
   private readonly apiRateLimiter: TokenBucketRateLimiter;
   private readonly pageRateLimiter: TokenBucketRateLimiter;
+  private readonly hostRateLimiter: TokenBucketRateLimiter;
   private readonly pageTimeoutMs: number;
   private readonly apiTimeoutMs: number;
   private readonly clock: Clock;
@@ -154,6 +158,9 @@ export class BwikiProvider implements LoreProvider {
     this.pageRateLimiter =
       options.pageRateLimiter ??
       createBwikiPageRateLimiter({ clock: this.clock });
+    this.hostRateLimiter =
+      options.hostRateLimiter ??
+      createBwikiHostRateLimiter({ clock: this.clock });
     this.pageTimeoutMs = options.pageTimeoutMs ?? DEFAULT_BWIKI_PAGE_TIMEOUT_MS;
     this.apiTimeoutMs = options.apiTimeoutMs ?? DEFAULT_BWIKI_API_TIMEOUT_MS;
   }
@@ -186,6 +193,49 @@ export class BwikiProvider implements LoreProvider {
     }
   }
 
+  private scheduleWithHostGate<T>(
+    channelLimiter: TokenBucketRateLimiter,
+    preFlightCheck: () => void,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    // Reject runaway concurrent bursts BEFORE queueing into either channel
+    if (
+      this.hostRateLimiter.maxQueueDepth !== null &&
+      this.hostRateLimiter.getPendingCount() >= this.hostRateLimiter.maxQueueDepth
+    ) {
+      preFlightCheck();
+      return Promise.reject(
+        new ProviderError({
+          code: 'RATE_LIMITED_COOLDOWN',
+          source: 'bwiki',
+          message: `Too many concurrent BWIKI requests queued (${this.hostRateLimiter.getPendingCount()}/${this.hostRateLimiter.maxQueueDepth}). Keep parallel batch size <=2 or switch to Fandom.`,
+          retryable: true,
+          retryAfterSeconds: 3,
+          circuitShortCircuit: true,
+        }),
+      );
+    }
+
+    return this.hostRateLimiter
+      .schedule(
+        () => channelLimiter.schedule(fn, { preFlightCheck }),
+        { preFlightCheck },
+      )
+      .catch((err) => {
+        if (err instanceof RateLimitQueueOverflowError) {
+          throw new ProviderError({
+            code: 'RATE_LIMITED_COOLDOWN',
+            source: 'bwiki',
+            message: `${err.message} Switch to Fandom or wait briefly before retrying BWIKI.`,
+            retryable: true,
+            retryAfterSeconds: 3,
+            circuitShortCircuit: true,
+          });
+        }
+        throw err;
+      });
+  }
+
   /**
    * Reads a BWIKI main-namespace page via Varnish CDN HTML (`/ys/<Title>`).
    * Enforces path whitelist on both initial title and any 3xx redirect target.
@@ -215,9 +265,10 @@ export class BwikiProvider implements LoreProvider {
     // Fast-fail in 0ms when circuit is strictly OPEN (no artificial rate-limiter wait)
     this.assertPageCircuitNotOpen();
 
-    const promise = this.pageRateLimiter
-      .schedule<ProviderRawPage>(
-        async () => {
+    const promise = this.scheduleWithHostGate<ProviderRawPage>(
+      this.pageRateLimiter,
+      () => this.assertPageCircuitNotOpen(),
+      async () => {
       const check = this.circuitBreaker.tryAcquire('bwiki_page');
       if (!check.allowed) {
         throw new ProviderError({
@@ -324,6 +375,12 @@ export class BwikiProvider implements LoreProvider {
 
           if (response.status === 567 || response.status === 403) {
             markFailure(`http_${response.status}`);
+            // Asymmetric linkage: host-wide block on CDN page also cools down API channel
+            // so the same request or immediate follow-up never double-hits `/ys/api.php`.
+            this.circuitBreaker.recordFailure(
+              'bwiki_api',
+              `linked_page_http_${response.status}`,
+            );
             const snap = this.circuitBreaker.getSnapshot('bwiki_page');
             throw new ProviderError({
               code: 'WAF_BLOCKED',
@@ -407,12 +464,10 @@ export class BwikiProvider implements LoreProvider {
           this.circuitBreaker.releaseProbe('bwiki_page');
         }
       }
-        },
-        { preFlightCheck: () => this.assertPageCircuitNotOpen() },
-      )
-      .finally(() => {
-        this.inFlightPages.delete(dedupeKey);
-      });
+      },
+    ).finally(() => {
+      this.inFlightPages.delete(dedupeKey);
+    });
 
     this.inFlightPages.set(dedupeKey, promise);
     return promise;
@@ -424,7 +479,9 @@ export class BwikiProvider implements LoreProvider {
     // Fast-fail in 0ms when API circuit is strictly OPEN (no artificial token-bucket wait)
     this.assertApiCircuitNotOpen();
 
-    return this.apiRateLimiter.schedule(
+    return this.scheduleWithHostGate<T>(
+      this.apiRateLimiter,
+      () => this.assertApiCircuitNotOpen(),
       async () => {
         const check = this.circuitBreaker.tryAcquire('bwiki_api');
         if (!check.allowed) {
@@ -561,7 +618,6 @@ export class BwikiProvider implements LoreProvider {
           }
         }
       },
-      { preFlightCheck: () => this.assertApiCircuitNotOpen() },
     );
   }
 

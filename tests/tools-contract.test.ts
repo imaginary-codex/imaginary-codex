@@ -443,7 +443,7 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
     }
   });
 
-  it('CLI doctor recommends IMAGINARY_CODEX_SOURCES=zh when Fandom times out, and cache stats/clear work cleanly', async () => {
+  it('CLI doctor keeps recommending IMAGINARY_CODEX_SOURCES=both with dynamic runtime recovery when Fandom times out, and cache stats/clear work cleanly', async () => {
     const cacheDir = await makeTempDir();
     const transport = new RecordingMockTransport((req) => {
       if (req.url.includes('genshin-impact.fandom.com')) {
@@ -470,7 +470,8 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
     );
     expect(code).toBe(0);
     expect(doctorErr).toHaveLength(0);
-    expect(doctorOut.join('\n')).toContain('Recommendation: IMAGINARY_CODEX_SOURCES=zh');
+    expect(doctorOut.join('\n')).toContain('Recommendation: IMAGINARY_CODEX_SOURCES=both');
+    expect(doctorOut.join('\n')).toContain('recovers automatically');
     expect(doctorOut.join('\n')).toContain('BWIKI (zh):         OK');
     expect(doctorOut.join('\n')).toContain('Fandom (en):        UNAVAILABLE');
 
@@ -1523,5 +1524,192 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
     expect(skillRaw).toContain('imaginary-codex search');
     expect(skillRaw).toContain('NEVER exceed 7 total calls');
     expect(skillRaw).toContain('Zero English-to-Chinese Back-Translation');
+  });
+
+  it('v0.2 RC2: returns isError=false for upstream cooldown/NOT_FOUND (preventing host server-wide circuit trips) while keeping isError=true for INVALID_INPUT, expands carrier short entries over 600 total tokens, hints empty-shell leads, and removes dead Fandom alias', async () => {
+    const cacheDir = await makeTempDir();
+    const clock = new VirtualClock(1_700_000_000_000);
+
+    // 1. Fandom item page mimicking Princess' Box: __lead__ ~115 tok, total > 600 tok (Other Languages + Change History), s1 Description L1 ~120 tok
+    const longLeadText =
+      'The Synthetic Silver Casket is one of three ancient caskets discovered in the mountain vault, linked to the royal chronicle and the forgotten murals of the northern peaks. '.repeat(
+        3,
+      );
+    const otherLangRows = Array.from(
+      { length: 14 },
+      (_, i) =>
+        `<tr><td>Language ${i + 1}</td><td>Synthetic Silver Casket Variant Name ${i + 1}</td><td>Literal meaning explanation ${i + 1}</td></tr>`,
+    ).join('');
+    const fandomBoxHtml = `<div class="mw-parser-output">
+      <p>${longLeadText}</p>
+      <h2><span class="mw-headline" id="Description">Description</span></h2>
+      <p>A frost-carved box left by the princess. "The fourth mural will never be finished."</p>
+      <h2><span class="mw-headline" id="Other_Languages">Other Languages</span></h2>
+      <table>${otherLangRows}</table>
+      <h2><span class="mw-headline" id="Change_History">Change History</span></h2>
+      <div class="change-history"><ul><li>Version 1.2 - Released.</li><li>Version 3.3 - Adjusted display title.</li></ul></div>
+    </div>`;
+
+    // 2. BWIKI weapon page mimicking 雪葬的星银: 7-tok lead, >700 total tokens from stats/mats, L1 `故事` ~120 tok
+    const bwikiWeaponHtml = `<script>RLCONF={"wgTitle":"虚构星银剑","wgCategories":["武器"],"wgRevisionId":3001};</script>
+      <div class="mw-parser-output">
+        <p>初始外观 突破2阶后</p>
+        <h2><span class="mw-headline" id="详细面板">详细面板</span></h2>
+        <p>${'攻击力数值等级成长对照表条目记录。'.repeat(40)}</p>
+        <h2><span class="mw-headline" id="突破材料">突破材料</span></h2>
+        <p>${'高塔破瓦沉重号角凝液突破材料表。'.repeat(40)}</p>
+        <h2><span class="mw-headline" id="故事">故事</span></h2>
+        <p>祭司之女将星银铸成的大剑交予异乡勇士，愿他带回希望。</p>
+      </div>`;
+
+    // 3. BWIKI editorial page mimicking 伊斯塔露: 35-tok copyright lead + substantive H2 sections
+    const bwikiCopyrightStubHtml = `<script>RLCONF={"wgTitle":"虚构执政","wgCategories":["人物"],"wgRevisionId":3002};</script>
+      <div class="mw-parser-output">
+        <p>本文由社区考据组整理，未经允许请勿转载。</p>
+        <h2><span class="mw-headline" id="简介">简介</span></h2>
+        <p>${'这是较长的社区人物简介整理正文内容。'.repeat(40)}</p>
+        <h2><span class="mw-headline" id="经历">经历</span></h2>
+        <p>${'这是较长的社区人物经历整理正文内容。'.repeat(40)}</p>
+      </div>`;
+
+    const transport = new RecordingMockTransport((req) => {
+      if (req.url.includes('wiki.biligame.com/ys/%E9%99%90%E6%B5%81%E8%AF%8D%E6%9D%A1')) {
+        return { status: 567, headers: {}, body: 'Blocked' };
+      }
+      if (req.url.includes('wiki.biligame.com/ys/%E8%99%9A%E6%9E%84%E6%98%9F%E9%93%B6%E5%89%91')) {
+        return { status: 200, headers: {}, body: bwikiWeaponHtml };
+      }
+      if (req.url.includes('wiki.biligame.com/ys/%E8%99%9A%E6%9E%84%E6%89%A7%E6%94%BF')) {
+        return { status: 200, headers: {}, body: bwikiCopyrightStubHtml };
+      }
+      if (req.url.includes('genshin-impact.fandom.com/api.php')) {
+        const parsed = new URL(req.url);
+        const page = parsed.searchParams.get('page');
+        if (page === 'Synthetic Silver Casket') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              parse: {
+                title: 'Synthetic Silver Casket',
+                revid: 9100,
+                categories: [{ category: 'Quest_Items' }],
+                text: fandomBoxHtml,
+              },
+            }),
+          };
+        }
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            error: { code: 'missingtitle', info: 'The page does not exist.' },
+          }),
+        };
+      }
+      return { status: 404, headers: {}, body: 'Not found' };
+    });
+
+    const service = new LoreService({
+      config: loadRuntimeConfig({
+        IMAGINARY_CODEX_CACHE_DIR: cacheDir,
+        IMAGINARY_CODEX_SOURCES: 'both',
+      }),
+      transport,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      clock,
+    });
+
+    // A. MCP protocol layer: upstream WAF_BLOCKED / RATE_LIMITED_COOLDOWN / NOT_FOUND -> isError: false; INVALID_INPUT -> isError: true
+    const { server } = createImaginaryCodexServer({ service });
+    const client = new Client({ name: 'rc2-test-client', version: '0.1.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    try {
+      const mcpBlocked = await client.callTool({
+        name: 'read_entry_sections',
+        arguments: { title: '限流词条', source: 'bwiki', section_ids: ['__lead__'] },
+      });
+      expect(mcpBlocked.isError).toBe(false);
+      const blockedEnv = JSON.parse(
+        (mcpBlocked.content as Array<{ type: string; text: string }>)[0]!.text,
+      ) as ReadEntrySectionsOutput;
+      expect(blockedEnv.error?.code).toBe('WAF_BLOCKED');
+      expect(blockedEnv.degraded).toBe(true);
+
+      const mcpNotFound = await client.callTool({
+        name: 'read_entry_sections',
+        arguments: { title: 'Nonexistent Page', source: 'fandom', section_ids: ['__lead__'] },
+      });
+      expect(mcpNotFound.isError).toBe(false);
+      const notFoundEnv = JSON.parse(
+        (mcpNotFound.content as Array<{ type: string; text: string }>)[0]!.text,
+      ) as ReadEntrySectionsOutput;
+      expect(notFoundEnv.error?.code).toBe('NOT_FOUND');
+
+      const mcpInvalid = await client.callTool({
+        name: 'read_entry_sections',
+        arguments: { title: 'Synthetic Silver Casket', source: 'fandom' },
+      });
+      expect(mcpInvalid.isError).toBe(true);
+      const invalidEnv = JSON.parse(
+        (mcpInvalid.content as Array<{ type: string; text: string }>)[0]!.text,
+      ) as ReadEntrySectionsOutput;
+      expect(invalidEnv.error?.code).toBe('INVALID_INPUT');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+
+    // B. Fandom item page with >80 tok lead & >600 total tok auto-expands s1 Description
+    const boxRead = await service.readEntrySections({
+      title: 'Synthetic Silver Casket',
+      source: 'fandom',
+      section_ids: ['__lead__'],
+    });
+    expect(validators.read(boxRead)).toBe(true);
+    expect(boxRead.data?.sections.map((s) => s.section_id)).toEqual([
+      '__lead__',
+      's1',
+    ]);
+    expect(boxRead.data?.sections[1]?.content).toContain('fourth mural');
+
+    // Advance virtual clock past BWIKI 180s cooldown before reading healthy BWIKI test pages
+    clock.advance(181_000);
+
+    // C. BWIKI weapon page with 7-tok lead & >600 total tok auto-expands s3 故事
+    const weaponRead = await service.readEntrySections({
+      title: '虚构星银剑',
+      source: 'bwiki',
+      section_ids: ['__lead__'],
+    });
+    expect(validators.read(weaponRead)).toBe(true);
+    expect(weaponRead.data?.sections.some((s) => s.heading === '故事')).toBe(true);
+    expect(
+      weaponRead.data?.sections.find((s) => s.heading === '故事')?.provenance,
+    ).toBe('ingame_text_transcribed');
+
+    // D. BWIKI editorial copyright-stub lead (<60 tok) surfaces available section hints without expanding long prose
+    const stubRead = await service.readEntrySections({
+      title: '虚构执政',
+      source: 'bwiki',
+      section_ids: ['__lead__'],
+    });
+    expect(validators.read(stubRead)).toBe(true);
+    expect(stubRead.data?.sections.map((s) => s.section_id)).toEqual(['__lead__']);
+    expect(stubRead.data?.short_entry_hint).toContain('s1:简介');
+    expect(stubRead.data?.short_entry_hint).toContain('s2:经历');
+    expect(
+      stubRead.warnings.some((w) => w.code === 'SHORT_ENTRY_BODY_IN_SUBSECTION'),
+    ).toBe(true);
+
+    // E. Default aliases.yaml no longer contains the dead Fandom title `Seal of Chymical Marriage`
+    const defaultAliases = AliasRegistry.loadDefault();
+    expect(defaultAliases.lookup('密合之约印')).toBeNull();
+    expect(defaultAliases.lookup('Seal of Chymical Marriage')).toBeNull();
   });
 });

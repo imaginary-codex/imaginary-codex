@@ -3,7 +3,9 @@ import { VirtualClock } from '../src/core/http/clock.js';
 import {
   BWIKI_API_MIN_REFILL_INTERVAL_MS,
   createBwikiApiRateLimiter,
+  createBwikiHostRateLimiter,
   createBwikiPageRateLimiter,
+  RateLimitQueueOverflowError,
 } from '../src/core/http/token-bucket.js';
 import { loadRuntimeConfig } from '../src/config/runtime-config.js';
 
@@ -95,13 +97,13 @@ describe('BWIKI API token-bucket rate limiter (G1 locked parameters)', () => {
     expect(cfgSlow.bwikiApiIntervalMs).toBe(12_000);
   });
 
-  it('enforces Phase 3 tuned polite token bucket on BWIKI CDN page reads (burst=3, refill=2500ms, minSpacing=1000ms)', async () => {
+  it('enforces RC2 tuned polite token bucket on BWIKI CDN page reads (burst=2, refill=3000ms, minSpacing=1200ms)', async () => {
     const clock = new VirtualClock(3_000_000);
     const pageLimiter = createBwikiPageRateLimiter({ clock });
 
-    expect(pageLimiter.capacity).toBe(3);
-    expect(pageLimiter.refillIntervalMs).toBe(2_500);
-    expect(pageLimiter.minSpacingMs).toBe(1_000);
+    expect(pageLimiter.capacity).toBe(2);
+    expect(pageLimiter.refillIntervalMs).toBe(3_000);
+    expect(pageLimiter.minSpacingMs).toBe(1_200);
     expect(pageLimiter.maxConcurrency).toBe(1);
 
     const ts: number[] = [];
@@ -110,7 +112,30 @@ describe('BWIKI API token-bucket rate limiter (G1 locked parameters)', () => {
         ts.push(clock.now());
       });
     }
-    // 1st immediate, 2nd +1s, 3rd +2s (burst=3), 4th waits for token refill at +2.5s -> clamped by minSpacing 1s (+3s)
-    expect(ts).toEqual([3_000_000, 3_001_000, 3_002_000, 3_003_000]);
+    // 1st immediate (t+0), 2nd burst after minSpacing (t+1200), 3rd waits for refill at t+3000, 4th at t+6000
+    expect(ts).toEqual([3_000_000, 3_001_200, 3_003_000, 3_006_000]);
+  });
+
+  it('enforces BWIKI host-level shared serial gate (maxConcurrency=1, minSpacing=1200ms, maxQueueDepth=4)', async () => {
+    const clock = new VirtualClock(4_000_000);
+    const hostLimiter = createBwikiHostRateLimiter({ clock });
+
+    expect(hostLimiter.capacity).toBe(1);
+    expect(hostLimiter.minSpacingMs).toBe(1_200);
+    expect(hostLimiter.maxQueueDepth).toBe(4);
+    expect(hostLimiter.maxConcurrency).toBe(1);
+
+    const ts: number[] = [];
+    const tasks = [1, 2, 3, 4].map(() =>
+      hostLimiter.schedule(async () => {
+        ts.push(clock.now());
+      }),
+    );
+    // 5th concurrent caller exceeds maxQueueDepth=4 and rejects immediately
+    await expect(hostLimiter.schedule(async () => undefined)).rejects.toBeInstanceOf(
+      RateLimitQueueOverflowError,
+    );
+    await Promise.all(tasks);
+    expect(ts).toEqual([4_000_000, 4_001_200, 4_002_400, 4_003_600]);
   });
 });

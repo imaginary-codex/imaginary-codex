@@ -354,9 +354,14 @@ export function generateChineseMorphVariants(query: string): string[] {
   return variants;
 }
 
+const COOLDOWN_CDN_CLAUSE_PATTERN =
+  /[了着过吗呢吧啊呀这那说问道]/;
+
 /**
  * Extracts up to 2 plausible CJK page-title candidates from a multi-word query
  * for zero-API-quota CDN/cache probing when BWIKI `/ys/api.php` is in cooldown.
+ * Filters out long narrative clauses (e.g. "留下了这样的话") so cooldown fallback
+ * never sends hopeless non-title probes to CDN.
  */
 function extractCooldownCdnCandidates(query: string): string[] {
   const tokens = query
@@ -365,10 +370,11 @@ function extractCooldownCdnCandidates(query: string): string[] {
     .filter(
       (t) =>
         t.length >= 2 &&
-        t.length <= 18 &&
+        t.length <= 10 &&
         hasCjk(t) &&
         !MULTIWORD_STOPWORDS.has(t.toLowerCase()) &&
         !NATURAL_LANGUAGE_QUESTION_PATTERN.test(t) &&
+        !COOLDOWN_CDN_CLAUSE_PATTERN.test(t) &&
         isAllowedBwikiPageUrl(t),
     );
 
@@ -966,6 +972,7 @@ export class LoreSearchEngine {
     let fandomTopParsed: ParsedPage | null = null;
 
     let bwikiPageFailed = false;
+    let bwikiPageHitRateLimit = false;
     let bwikiApiFailed = false;
     let bwikiApiSucceeded = false;
     let bwikiApiExecuted = false;
@@ -978,6 +985,9 @@ export class LoreSearchEngine {
           return;
         }
         bwikiPageFailed = true;
+        if (err.code === 'RATE_LIMITED_COOLDOWN' || err.code === 'WAF_BLOCKED') {
+          bwikiPageHitRateLimit = true;
+        }
         degraded = true;
         addWarning({
           code:
@@ -1284,7 +1294,9 @@ export class LoreSearchEngine {
     };
 
     // --- Tier 4: BWIKI `/ys/api.php` Token-Bucket Fallback (ONLY when Tiers 2-3 missed) ---
-    if (bwikiEnabled && !bwikiDirectPage) {
+    // If Tier 2 CDN page probe hit a host-level block/cooldown, skip Tier 4 API
+    // so a single search call never double-triggers cooldown on the same host.
+    if (bwikiEnabled && !bwikiDirectPage && !bwikiPageHitRateLimit) {
       // Authoritative ZH query priority: verified Fandom `#Other_Languages` anchor -> alias canonical_zh -> normalizedQuery
       const anchoredZhQuery =
         bilingualAnchor?.source === 'fandom_other_languages' && bilingualAnchor.zh
@@ -1448,11 +1460,15 @@ export class LoreSearchEngine {
       }
     }
 
-    // Check if ALL enabled sources failed with zero results
+    // Check if ALL enabled sources failed with zero results.
+    // Note: if Tier 4 API completed cleanly with 0 hits after a transient CDN timeout (Audit B6),
+    // return empty results with degraded=true. If Tier 4 itself failed (even on a fallback query
+    // after an initial empty search, e.g. id:12781), treat BWIKI as failed rather than emitting NO_SEARCH_MATCH.
+    const bwikiApiCompletedCleanly = bwikiApiSucceeded && !bwikiApiFailed;
     const bwikiCompletelyFailed =
       bwikiEnabled &&
       !bwikiDirectPage &&
-      !bwikiApiSucceeded &&
+      !bwikiApiCompletedCleanly &&
       bwikiCandidates.length === 0 &&
       (bwikiApiFailed || bwikiPageFailed);
     const fandomCompletelyFailed =
@@ -1480,12 +1496,16 @@ export class LoreSearchEngine {
             bwikiApiSnap.state === 'OPEN' ? bwikiApiSnap.retryAfterSeconds : 0,
             bwikiPageSnap.state === 'OPEN' ? bwikiPageSnap.retryAfterSeconds : 0,
           );
+          const knownEnTitle =
+            aliasMatched?.canonical_en ?? bilingualAnchor?.en ?? null;
           const cdnNote =
             bwikiCooldownActive && bwikiPageSnap.state !== 'OPEN'
               ? ' Direct BWIKI CDN page reads (get_entry_outline / read_entry_sections) remain available.'
               : '';
           const altNote = fandomConfiguredHealthy
-            ? ' Fandom is healthy—switch immediately to lang="both" or lang="en" instead of retrying BWIKI.'
+            ? knownEnTitle
+              ? ` Fandom is healthy—switch immediately to lang="both" or lang="en" (known English title: "${knownEnTitle}") instead of retrying BWIKI.`
+              : ' Fandom is healthy—switch immediately to lang="both" or lang="en" instead of retrying BWIKI.'
             : '';
           return createEnvelope<SearchLoreData, 'search_lore'>({
             tool: 'search_lore',
@@ -1800,6 +1820,56 @@ export class LoreSearchEngine {
             addWarning(w);
           }
         }
+      } else if (
+        !topParsed &&
+        topResult.source_site === 'fandom' &&
+        !fandomFailed &&
+        this.circuitBreaker.getSnapshot('fandom').state !== 'OPEN'
+      ) {
+        try {
+          topParsed = await this.fetchAndParse('fandom', topResult.title);
+          if (topParsed) {
+            parsedPagesByKey.set(topParsed.entry_id, topParsed);
+            parsedPagesByKey.set(`fandom:${topResult.title}`, topParsed);
+            topResult.is_disambiguation = topParsed.is_disambiguation;
+            topResult.disambiguation_targets = topParsed.disambiguation_targets;
+            topResult.game_version = topParsed.game_version;
+            topResult.revision_id = topParsed.revision_id;
+            topResult.revision_timestamp = topParsed.revision_timestamp;
+            topResult.preliminary_provenance = computePrimaryProvenance(topParsed);
+            if (!topResult.snippet && topParsed.lead_summary) {
+              topResult.snippet = truncateSummary(topParsed.lead_summary, 500);
+            }
+            if (!topResult.cross_lang_titles && topParsed.cross_lang_titles) {
+              topResult.cross_lang_titles = topParsed.cross_lang_titles;
+            }
+            for (const w of topParsed.warnings) {
+              addWarning(w);
+            }
+          }
+        } catch (err) {
+          if (
+            err instanceof ProviderError &&
+            (err.code === 'SOURCE_TIMEOUT' ||
+              err.code === 'RATE_LIMITED_COOLDOWN' ||
+              err.code === 'WAF_BLOCKED')
+          ) {
+            fandomFailed = true;
+            degraded = true;
+            addWarning({
+              code:
+                err.code === 'RATE_LIMITED_COOLDOWN' ||
+                err.code === 'WAF_BLOCKED'
+                  ? 'CIRCUIT_BREAKER_OPEN'
+                  : 'SOURCE_DEGRADED',
+              source: 'fandom',
+              message: err.message,
+              ...(err.retryAfterSeconds !== undefined
+                ? { retry_after_seconds: err.retryAfterSeconds }
+                : {}),
+            });
+          }
+        }
       }
 
       if (topParsed) {
@@ -1895,9 +1965,12 @@ export class LoreSearchEngine {
         suggestions: suggestions.slice(0, 3),
       };
 
+      const hasDegradedSource = bwikiApiFailed || bwikiPageFailed || fandomFailed;
       addWarning({
         code: 'NO_SEARCH_MATCH',
-        message: `No lore entries matched "${rawQuery}" (${checkedScope}). Do not infer or fabricate canon details when no in-game source matches.`,
+        message: hasDegradedSource
+          ? `No lore entries matched "${rawQuery}" in the currently available sources (${checkedScope}; another source was temporarily in cooldown). Do not infer or fabricate canon details.`
+          : `No lore entries matched "${rawQuery}" (${checkedScope}). Do not infer or fabricate canon details when no in-game source matches.`,
       });
     }
 

@@ -1063,22 +1063,19 @@ export class LoreService {
       this.cache.probeWritable(),
     ]);
 
-    let recommendedSources: 'both' | 'zh' | 'en' = 'both';
+    const recommendedSources: 'both' | 'zh' | 'en' = 'both';
     let recommendationReason =
-      'Both BWIKI and Fandom are reachable; use IMAGINARY_CODEX_SOURCES=both for full bilingual lore research.';
+      'Keep default IMAGINARY_CODEX_SOURCES=both for full bilingual lore research; temporary outages are automatically skipped and re-probed at runtime.';
 
     if (bwikiProbe.ok && !fandomProbe.ok) {
-      recommendedSources = 'zh';
       recommendationReason =
-        'BWIKI is reachable while Fandom timed out or was unreachable; set IMAGINARY_CODEX_SOURCES=zh to skip Fandom timeouts.';
+        'BWIKI is reachable while Fandom is currently unreachable. Keep default IMAGINARY_CODEX_SOURCES=both so Fandom recovers automatically when network conditions change; only set IMAGINARY_CODEX_SOURCES=zh if you permanently lack Fandom access and want to skip the initial timeout check.';
     } else if (!bwikiProbe.ok && fandomProbe.ok) {
-      recommendedSources = 'en';
       recommendationReason =
-        'Fandom is reachable while BWIKI was unreachable; set IMAGINARY_CODEX_SOURCES=en until BWIKI connectivity recovers.';
+        'Fandom is reachable while BWIKI is currently unreachable. Keep default IMAGINARY_CODEX_SOURCES=both so BWIKI resumes automatically once accessible; avoid permanently locking IMAGINARY_CODEX_SOURCES=en.';
     } else if (!bwikiProbe.ok && !fandomProbe.ok) {
-      recommendedSources = 'both';
       recommendationReason =
-        'Neither source responded; verify internet access or HTTPS_PROXY / HTTP_PROXY settings.';
+        'Neither source responded during this check; keep IMAGINARY_CODEX_SOURCES=both and verify internet access or HTTPS_PROXY / HTTP_PROXY settings.';
     }
 
     return {

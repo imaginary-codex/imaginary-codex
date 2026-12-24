@@ -160,6 +160,88 @@ export function parseWikiPage(rawPage: ProviderRawPage): ParsedPage {
     }
   }
 
+  // Promote BWIKI artifact 5-piece `.main-line-wrap.relic` tabbed stories into canonical
+  // `<h2>圣遗物故事</h2>` + `<h3>部位·件名</h3>` sections so all 5 pieces are deterministically
+  // readable and classified as `ingame_text_transcribed`.
+  if (
+    rawPage.source_site === 'bwiki' &&
+    pageType === 'artifact' &&
+    !docMeta.hasBeiluBreadcrumb &&
+    !docMeta.isUnreleasedSummaryPage &&
+    !docMeta.hasDisambiguationMarker
+  ) {
+    const relicWrap = root
+      .find('.main-line-wrap.relic, .resp-tabs')
+      .filter((_idx, el) => $(el).find('.resp-tabs-container .story').length > 0)
+      .first();
+    if (relicWrap.length > 0) {
+      const tabLabels = relicWrap
+        .find('.resp-tabs-list > *')
+        .toArray()
+        .map((el) => $(el).text().replace(/\s+/g, ' ').trim());
+      const tabContents = relicWrap
+        .find('.resp-tabs-container > .resp-tab-content')
+        .toArray();
+      if (tabContents.length > 0) {
+        const wrapper = $('<div class="ic-bwiki-artifact-stories"></div>');
+        wrapper.append(
+          '<h2><span class="mw-headline" id="圣遗物故事">圣遗物故事</span></h2>',
+        );
+        let addedPieces = 0;
+        tabContents.forEach((tabEl, idx) => {
+          const $tab = $(tabEl);
+          const rawLabel = tabLabels[idx] || `部件${idx + 1}`;
+          const slotMatch = rawLabel.match(
+            /^(.*?)(生之花|死之羽|时之沙|空之杯|理之冠)$/,
+          );
+          const pieceHeading =
+            slotMatch && slotMatch[1] && slotMatch[2]
+              ? `${slotMatch[2]}·${slotMatch[1].trim()}`
+              : rawLabel;
+
+          const itemEl = $tab.find('.item').first();
+          const storyEl = $tab.find('.story').first();
+          const itemPlain = itemEl.text().replace(/\s+/g, ' ').trim();
+          const storyPlain = storyEl.text().replace(/\s+/g, ' ').trim();
+          if (!itemPlain && !storyPlain) {
+            return;
+          }
+
+          const headingEl = $('<h3></h3>');
+          const spanEl = $('<span class="mw-headline"></span>');
+          spanEl.attr('id', pieceHeading);
+          spanEl.text(pieceHeading);
+          headingEl.append(spanEl);
+          wrapper.append(headingEl);
+
+          if (itemPlain) {
+            const pItem = $('<p></p>');
+            pItem.html(itemEl.html() ?? '');
+            wrapper.append(pItem);
+          }
+          if (storyPlain) {
+            const storyDiv = $('<div class="ic-artifact-story"></div>');
+            storyDiv.html(storyEl.html() ?? '');
+            wrapper.append(storyDiv);
+          }
+          addedPieces += 1;
+        });
+        if (addedPieces > 0) {
+          relicWrap.remove();
+          // Insert right before the first existing H2 (or at root end when none exist)
+          // so non-lore siblings after `.relic` stay in `__lead__` (`wiki_editorial`) and
+          // NEVER leak into the 5th artifact piece's L1 section!
+          const firstH2 = root.children('h2, .mw-heading2').first();
+          if (firstH2.length > 0) {
+            firstH2.before(wrapper);
+          } else {
+            root.append(wrapper);
+          }
+        }
+      }
+    }
+  }
+
   // Step 3: Extract decoded structured footnotes (`citations[]`)
   const { citations } = extractCitations($, root, rawPage.source_site);
 

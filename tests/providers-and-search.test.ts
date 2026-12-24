@@ -1654,4 +1654,217 @@ describe('Phase 2B: LoreSearchEngine 5-tier priority pipeline & cross-language a
     expect(nonCdRes.error?.message).toContain('lang="both"');
     expect(validateSearchOutput(nonCdRes)).toBe(true);
   });
+
+  it('v0.2 RC2: serializes BWIKI page+API via host gate, links bwiki_page 567 to bwiki_api (zero double-567 in one search), avoids false NO_SEARCH_MATCH on fallback 567, and builds Fandom top_entry_preview on lang="en"', async () => {
+    // 1. Host-level serial gate prevents concurrent page + API hits and caps burst queue depth
+    const gateClock = new VirtualClock(1_000_000);
+    const gateCircuit = new SessionCircuitBreaker({ clock: gateClock });
+    let activeBwiki = 0;
+    let peakActiveBwiki = 0;
+    const hitTimes: number[] = [];
+
+    const gateTransport = new MockTransport(async (req) => {
+      activeBwiki += 1;
+      peakActiveBwiki = Math.max(peakActiveBwiki, activeBwiki);
+      hitTimes.push(gateClock.now());
+      await Promise.resolve();
+      activeBwiki -= 1;
+      if (req.url.includes('/ys/api.php')) {
+        return jsonResponse({
+          query: { search: [{ title: '虚构条目', snippet: '摘要' }] },
+        });
+      }
+      return htmlResponse(
+        '<div class="mw-parser-output"><p>虚构正文。</p></div>',
+        200,
+      );
+    });
+
+    const gateBwiki = new BwikiProvider({
+      httpClient: new CompliantHttpClient({ transport: gateTransport }),
+      circuitBreaker: gateCircuit,
+      clock: gateClock,
+    });
+
+    const burstSettled = await Promise.allSettled([
+      gateBwiki.fetchPage('虚构页面一'),
+      gateBwiki.search('虚构查询一', 5),
+      gateBwiki.fetchPage('虚构页面二'),
+      gateBwiki.fetchPage('虚构页面三'),
+      gateBwiki.fetchPage('虚构页面四'),
+      gateBwiki.fetchPage('虚构页面五'),
+    ]);
+
+    expect(peakActiveBwiki).toBe(1);
+    const fulfilled = burstSettled.filter((r) => r.status === 'fulfilled');
+    const rejected = burstSettled.filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(4);
+    expect(rejected).toHaveLength(2);
+    for (let i = 1; i < hitTimes.length; i++) {
+      expect(hitTimes[i]! - hitTimes[i - 1]!).toBeGreaterThanOrEqual(1_200);
+    }
+    // Queue overflow does NOT trip the 180s circuit breaker
+    expect(gateCircuit.getSnapshot('bwiki_page').state).toBe('CLOSED');
+
+    // 2. Asymmetric linkage: Tier 2 CDN HTTP 567 links to bwiki_api so single search_lore hits BWIKI once (zero double-567) and includes known English title hint
+    const linkClock = new VirtualClock(2_000_000);
+    const linkCircuit = new SessionCircuitBreaker({ clock: linkClock });
+    const linkTransport = new MockTransport((req) => {
+      if (req.url.includes('wiki.biligame.com')) {
+        return htmlResponse('Blocked 567', 567);
+      }
+      return htmlResponse('Not found', 404);
+    });
+    const linkHttp = new CompliantHttpClient({ transport: linkTransport });
+    const linkEngine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({
+        httpClient: linkHttp,
+        circuitBreaker: linkCircuit,
+        clock: linkClock,
+      }),
+      fandomProvider: new FandomProvider({
+        httpClient: linkHttp,
+        circuitBreaker: linkCircuit,
+        clock: linkClock,
+      }),
+      circuitBreaker: linkCircuit,
+      aliasRegistry: AliasRegistry.fromEntries([
+        {
+          canonical_zh: '北境·地理',
+          canonical_en: 'Northspire Region',
+          section_hint: '沙尔·北境钟塔',
+          variants: ['北境钟塔'],
+        },
+      ]),
+      configuredSources: 'both',
+      clock: linkClock,
+    });
+
+    const firstHop567 = await linkEngine.search({
+      query: '北境钟塔',
+      lang: 'zh',
+    });
+    // Strictly 1 BWIKI HTTP request (Tier 2 CDN only; Tier 4 API was skipped!)
+    expect(linkTransport.requests).toHaveLength(1);
+    expect(linkCircuit.getSnapshot('bwiki_page').state).toBe('OPEN');
+    expect(linkCircuit.getSnapshot('bwiki_api').state).toBe('OPEN');
+    expect(firstHop567.error?.code).toBe('RATE_LIMITED_COOLDOWN');
+    expect(firstHop567.error?.message).toContain('Northspire Region');
+    expect(validateSearchOutput(firstHop567)).toBe(true);
+
+    // 3. id:12781 regression: initial empty search + fallback HTTP 567 returns RATE_LIMITED_COOLDOWN (NO false NO_SEARCH_MATCH) and skips narrative-clause CDN probes
+    const clauseClock = new VirtualClock(3_000_000);
+    const clauseCircuit = new SessionCircuitBreaker({ clock: clauseClock });
+    let apiAttempt = 0;
+    const clauseTransport = new MockTransport((req) => {
+      if (req.url.includes('/ys/api.php')) {
+        apiAttempt += 1;
+        if (apiAttempt === 1) {
+          return jsonResponse({ query: { search: [] } });
+        }
+        return htmlResponse('Blocked 567', 567);
+      }
+      return htmlResponse('Unexpected CDN probe', 567);
+    });
+    const clauseHttp = new CompliantHttpClient({ transport: clauseTransport });
+    const clauseEngine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({
+        httpClient: clauseHttp,
+        circuitBreaker: clauseCircuit,
+        clock: clauseClock,
+      }),
+      fandomProvider: new FandomProvider({
+        httpClient: clauseHttp,
+        circuitBreaker: clauseCircuit,
+        clock: clauseClock,
+      }),
+      circuitBreaker: clauseCircuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'both',
+      clock: clauseClock,
+    });
+
+    const clauseRes = await clauseEngine.search({
+      query: '作画的少女 留下了这样的话',
+      lang: 'zh',
+    });
+    expect(clauseRes.error?.code).toBe('RATE_LIMITED_COOLDOWN');
+    expect(
+      clauseRes.warnings.some((w) => w.code === 'NO_SEARCH_MATCH'),
+    ).toBe(false);
+    // Narrative clause "留下了这样的话" was filtered out -> zero hopeless CDN probes
+    const cdnProbes = clauseTransport.requests.filter(
+      (r) =>
+        r.url.includes('wiki.biligame.com/ys/') && !r.url.includes('/api.php'),
+    );
+    expect(cdnProbes.every((r) => !decodeURIComponent(r.url).includes('留下了这样的话'))).toBe(
+      true,
+    );
+    expect(validateSearchOutput(clauseRes)).toBe(true);
+
+    // 4. lang="en" high-confidence Fandom hit builds top_entry_preview and backfills empty snippet
+    const enClock = new VirtualClock(4_000_000);
+    const enCircuit = new SessionCircuitBreaker({ clock: enClock });
+    const fandomHtml = readFixture('fx-mix-02-fandom-editorial-blockquote.html');
+    const enTransport = new MockTransport((req) => {
+      const parsed = new URL(req.url);
+      if (parsed.searchParams.get('list') === 'search') {
+        return jsonResponse({
+          query: {
+            search: [
+              {
+                title: 'Silverpine Observer',
+                snippet: '',
+                timestamp: '2026-12-10T10:00:00Z',
+              },
+            ],
+          },
+        });
+      }
+      if (parsed.searchParams.get('action') === 'parse') {
+        return jsonResponse({
+          parse: {
+            title: 'Silverpine Observer',
+            revid: 441200,
+            categories: [{ category: 'Historical_Characters' }],
+            text: fandomHtml,
+          },
+        });
+      }
+      return htmlResponse('Not found', 404);
+    });
+    const enHttp = new CompliantHttpClient({ transport: enTransport });
+    const enEngine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({
+        httpClient: enHttp,
+        circuitBreaker: enCircuit,
+        clock: enClock,
+      }),
+      fandomProvider: new FandomProvider({
+        httpClient: enHttp,
+        circuitBreaker: enCircuit,
+        clock: enClock,
+      }),
+      circuitBreaker: enCircuit,
+      aliasRegistry: AliasRegistry.fromEntries([
+        {
+          canonical_zh: '银松观察者',
+          canonical_en: 'Silverpine Observer',
+        },
+      ]),
+      configuredSources: 'both',
+      clock: enClock,
+    });
+
+    const enRes = await enEngine.search({
+      query: 'Silverpine Observer',
+      lang: 'en',
+      include_top_outline: true,
+    });
+    expect(enRes.error).toBeNull();
+    expect(enRes.data?.top_entry_preview).not.toBeNull();
+    expect(enRes.data?.top_entry_preview?.sections.length).toBeGreaterThan(0);
+    expect(enRes.data?.results[0]?.snippet.length).toBeGreaterThan(0);
+    expect(validateSearchOutput(enRes)).toBe(true);
+  });
 });
