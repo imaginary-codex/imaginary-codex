@@ -389,8 +389,28 @@ export class LoreService {
           sec.internal_links = [];
         }
       }
+      const droppedSectionIds: string[] = [];
       while (data.sections.length > 1 && measure() > maxBytes) {
-        data.sections.pop();
+        const popped = data.sections.pop();
+        if (popped) {
+          droppedSectionIds.push(popped.section_id);
+        }
+      }
+      if (droppedSectionIds.length > 0) {
+        droppedSectionIds.reverse();
+        const dropNote = `Dropped trailing sections [${droppedSectionIds.join(', ')}] to stay within the ${maxBytes}-byte envelope budget; request them directly via section_ids if needed.`;
+        const existingTruncWarning = envelope.warnings.find(
+          (w) => w.code === 'CONTENT_TRUNCATED_BY_BUDGET',
+        );
+        if (existingTruncWarning) {
+          existingTruncWarning.message = `${existingTruncWarning.message} ${dropNote}`;
+        } else {
+          envelope.warnings.push({
+            code: 'CONTENT_TRUNCATED_BY_BUDGET',
+            source: data.source_site,
+            message: dropNote,
+          });
+        }
       }
       if (data.sections.length > 0 && measure() > maxBytes) {
         const last = data.sections[data.sections.length - 1]!;
@@ -503,6 +523,17 @@ export class LoreService {
       const warnings: WarningItem[] = [];
       const skipped: SkippedSource[] = [];
 
+      const altSource: SourceSite = source === 'bwiki' ? 'fandom' : 'bwiki';
+      const altDomain = altSource === 'fandom' ? 'fandom' : 'bwiki_page';
+      const altHealthy =
+        this.isSourceConfigured(altSource) &&
+        this.circuitBreaker.getSnapshot(altDomain).state !== 'OPEN';
+      const switchHint =
+        isDegraded && altHealthy
+          ? ` Switch immediately to source="${altSource}" instead of retrying "${source}" during cooldown.`
+          : '';
+      const enrichedMessage = `${err.message}${switchHint}`;
+
       if (err.code === 'RATE_LIMITED_COOLDOWN' || err.code === 'WAF_BLOCKED') {
         skipped.push({
           source,
@@ -514,7 +545,7 @@ export class LoreService {
         warnings.push({
           code: 'CIRCUIT_BREAKER_OPEN',
           source,
-          message: err.message,
+          message: enrichedMessage,
           ...(err.retryAfterSeconds !== undefined
             ? { retry_after_seconds: err.retryAfterSeconds }
             : {}),
@@ -523,7 +554,7 @@ export class LoreService {
         warnings.push({
           code: 'SOURCE_DEGRADED',
           source,
-          message: err.message,
+          message: enrichedMessage,
           ...(err.retryAfterSeconds !== undefined
             ? { retry_after_seconds: err.retryAfterSeconds }
             : {}),
@@ -533,7 +564,7 @@ export class LoreService {
       const errorObj: ErrorObject = {
         code: err.code,
         source: err.source,
-        message: err.message,
+        message: enrichedMessage,
         retryable: err.retryable,
         ...(err.retryAfterSeconds !== undefined
           ? { retry_after_seconds: err.retryAfterSeconds }
@@ -737,6 +768,22 @@ export class LoreService {
       }
 
       const warnings: WarningItem[] = [...page.warnings];
+      if (
+        cleanInput.filter_keyword &&
+        outline.sections.length === 0 &&
+        (outline.total_sections ?? 0) > 0
+      ) {
+        const h2List = page.sections.filter((s) => s.level === 2);
+        const headingSample = (h2List.length > 0 ? h2List : page.sections)
+          .slice(0, 8)
+          .map((s) => `${s.section_id}:${s.heading}`)
+          .join(', ');
+        warnings.push({
+          code: 'NO_KEYWORD_MATCH',
+          source,
+          message: `filter_keyword "${cleanInput.filter_keyword}" matched 0 section headings on "${page.canonical_title}" (${outline.total_sections} total sections). Top headings: ${headingSample}. Note: filter_keyword only filters section headings—use read_entry_sections(keyword=...) to search body text, or omit filter_keyword to view the outline.`,
+        });
+      }
       const expectedSectionsBeforeByteGuard = cleanInput.filter_keyword
         ? outline.sections.length
         : outline.h3_collapsed

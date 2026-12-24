@@ -1503,4 +1503,115 @@ describe('Phase 2B: LoreSearchEngine 5-tier priority pipeline & cross-language a
     expect(first567Res.data?.results.map((r) => r.title)).toEqual(['雾钟']);
     expect(validateSearchOutput(first567Res)).toBe(true);
   });
+
+  it('v0.2 Phase 5B: returns RATE_LIMITED_COOLDOWN (with switch hint) instead of ALL_SOURCES_UNAVAILABLE when alternate source is healthy, emits QUERY_TERMS_DROPPED on dropped entity terms, and falls back to Fandom sectionsnippet', async () => {
+    const clock = new VirtualClock(900_000);
+    const circuit = new SessionCircuitBreaker({ clock });
+    // Both bwiki_api AND bwiki_page are in cooldown, while Fandom is completely healthy
+    circuit.recordFailure('bwiki_api', 'http_567');
+    circuit.recordFailure('bwiki_page', 'http_567');
+
+    const transport = new MockTransport((req) => {
+      if (req.url.includes('genshin-impact.fandom.com/api.php')) {
+        const parsed = new URL(req.url);
+        if (parsed.searchParams.get('list') === 'search') {
+          expect(parsed.searchParams.get('srprop')).toContain('sectionsnippet');
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: 'Lantern Watch',
+                  snippet: '',
+                  sectionsnippet: 'Recovered via sectionsnippet fallback.',
+                  timestamp: '2026-12-20T00:00:00Z',
+                },
+              ],
+            },
+          });
+        }
+      }
+      if (req.url.includes('/ys/api.php')) {
+        const q = new URL(req.url).searchParams.get('srsearch') ?? '';
+        if (q === '银松守望者') {
+          return jsonResponse({
+            query: {
+              search: [{ title: '银松守望者', snippet: '虚构角色词条。' }],
+            },
+          });
+        }
+        return jsonResponse({ query: { search: [] } });
+      }
+      return htmlResponse('Not found', 404);
+    });
+
+    const http = new CompliantHttpClient({ transport });
+    const engineBoth = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      circuitBreaker: circuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'both',
+      clock,
+    });
+
+    // 1. lang="zh" during full BWIKI cooldown with healthy Fandom -> RATE_LIMITED_COOLDOWN + switch hint (NOT ALL_SOURCES_UNAVAILABLE)
+    const zhDuringCooldown = await engineBoth.search({
+      query: '雾钟回廊',
+      lang: 'zh',
+    });
+    expect(zhDuringCooldown.error?.code).toBe('RATE_LIMITED_COOLDOWN');
+    expect(zhDuringCooldown.error?.source).toBe('bwiki');
+    expect(zhDuringCooldown.error?.message).toContain('lang="both"');
+    expect(validateSearchOutput(zhDuringCooldown)).toBe(true);
+
+    // 2. Fandom search uses sectionsnippet fallback when snippet is empty
+    const fandomRes = await engineBoth.search({
+      query: 'Lantern Watch',
+      lang: 'en',
+      include_top_outline: false,
+    });
+    expect(fandomRes.error).toBeNull();
+    expect(fandomRes.data?.results[0]?.snippet).toContain(
+      'Recovered via sectionsnippet fallback.',
+    );
+    expect(validateSearchOutput(fandomRes)).toBe(true);
+
+    // 3. multiword_split dropping a substantive entity emits QUERY_TERMS_DROPPED warning
+    const cleanCircuit = new SessionCircuitBreaker({ clock });
+    const engineZh = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: http, circuitBreaker: cleanCircuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: http, circuitBreaker: cleanCircuit, clock }),
+      circuitBreaker: cleanCircuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'zh',
+      clock,
+    });
+    const droppedEntityRes = await engineZh.search({
+      query: '雾钟 银松守望者',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(droppedEntityRes.error).toBeNull();
+    expect(droppedEntityRes.data?.dropped_terms).toContain('雾钟');
+    const dropWarn = droppedEntityRes.warnings.find(
+      (w) => w.code === 'QUERY_TERMS_DROPPED',
+    );
+    expect(dropWarn).toBeDefined();
+    expect(dropWarn?.message).toContain('雾钟');
+    expect(dropWarn?.message).toContain('find_lore_relations');
+    expect(validateSearchOutput(droppedEntityRes)).toBe(true);
+
+    // 4. Stripping a pure concept suffix (`银松守望者身份` -> `银松守望者`) does NOT spam QUERY_TERMS_DROPPED
+    const conceptSuffixRes = await engineZh.search({
+      query: '银松守望者身份',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(conceptSuffixRes.error).toBeNull();
+    expect(conceptSuffixRes.data?.dropped_terms).toEqual(['身份']);
+    expect(
+      conceptSuffixRes.warnings.some((w) => w.code === 'QUERY_TERMS_DROPPED'),
+    ).toBe(false);
+    expect(validateSearchOutput(conceptSuffixRes)).toBe(true);
+  });
 });

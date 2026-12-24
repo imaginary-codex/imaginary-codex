@@ -1210,4 +1210,301 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
     expect(validators.outline(containerOutline)).toBe(true);
     expect(containerOutline.data?.cross_lang_titles).toBeNull();
   });
+
+  it('v0.2 Phase 5B: emits actionable NO_KEYWORD_MATCH headings on outline/read, separates citation-only vs block-cursor byte truncation, adds cooldown switch hint, and exposes stateless JSON CLI subcommands', async () => {
+    const cacheDir = await makeTempDir();
+    const clock = new VirtualClock(1_700_000_000_000);
+    const fandomHtml = readFixture('fx-mix-02-fandom-editorial-blockquote.html');
+
+    // Multi-block single section + many citations to test both block-level next_cursor & citation-only trim
+    const multiBlockParagraphs = Array.from(
+      { length: 8 },
+      (_, i) =>
+        `<p>Paragraph block ${i + 1}: Synthetic chronicle entry describing the northern archive bells and frostlight towers in clear detail for pagination verification.</p>`,
+    ).join('\n');
+    const manyFootnotes = Array.from(
+      { length: 14 },
+      (_, i) =>
+        `<li id="cite_note-${i + 1}">Synthetic footnote #${i + 1} referencing <a href="/wiki/Mistbell_Archive">Mistbell Archive</a> with extended bibliographic annotation text.</li>`,
+    ).join('');
+    const citeRefs = Array.from(
+      { length: 14 },
+      (_, i) => `<sup class="reference"><a href="#cite_note-${i + 1}">[${i + 1}]</a></sup>`,
+    ).join('');
+
+    const citationHeavyHtml = `<div class="mw-parser-output">
+      <p>Lead overview.</p>
+      <h2><span class="mw-headline" id="Archive_Notes">Archive Notes</span></h2>
+      <p>Complete short body text that fits cleanly while citations exceed the tight byte budget.${citeRefs}</p>
+      <h2><span class="mw-headline" id="Long_Chronicle">Long Chronicle</span></h2>
+      ${multiBlockParagraphs}
+      <ol class="references">${manyFootnotes}</ol>
+    </div>`;
+
+    const transport = new RecordingMockTransport((req) => {
+      if (req.url.includes('wiki.biligame.com')) {
+        return { status: 567, headers: {}, body: 'Rate limited' };
+      }
+      if (req.url.includes('genshin-impact.fandom.com/api.php')) {
+        const parsed = new URL(req.url);
+        if (parsed.searchParams.get('list') === 'search') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              query: {
+                search: [
+                  {
+                    title: 'Silverpine Observer',
+                    snippet: 'Synthetic archivist in Mistbell Corridor.',
+                    timestamp: '2026-12-10T10:00:00Z',
+                  },
+                ],
+              },
+            }),
+          };
+        }
+        if (parsed.searchParams.get('list') === 'backlinks') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              query: {
+                backlinks: [
+                  { pageid: 101, ns: 0, title: 'Mistbell Corridor' },
+                ],
+              },
+            }),
+          };
+        }
+        if (parsed.searchParams.get('action') === 'parse') {
+          const pageParam = parsed.searchParams.get('page');
+          if (pageParam === 'Citation Heavy Chronicle') {
+            return {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                parse: {
+                  title: 'Citation Heavy Chronicle',
+                  revid: 9001,
+                  categories: [{ category: 'Books' }],
+                  text: citationHeavyHtml,
+                },
+              }),
+            };
+          }
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              parse: {
+                title: 'Silverpine Observer',
+                revid: 441200,
+                categories: [{ category: 'Historical_Characters' }],
+                text: fandomHtml,
+              },
+            }),
+          };
+        }
+      }
+      return { status: 404, headers: {}, body: 'Not found' };
+    });
+
+    const service = new LoreService({
+      config: loadRuntimeConfig({
+        IMAGINARY_CODEX_CACHE_DIR: cacheDir,
+        IMAGINARY_CODEX_SOURCES: 'both',
+      }),
+      transport,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      clock,
+    });
+
+    // 1. get_entry_outline(filter_keyword) zero-match emits NO_KEYWORD_MATCH with top headings
+    const outlineMiss = await service.getEntryOutline({
+      title: 'Citation Heavy Chronicle',
+      source: 'fandom',
+      filter_keyword: 'NonexistentHeadingToken',
+    });
+    expect(validators.outline(outlineMiss)).toBe(true);
+    expect(outlineMiss.data?.sections).toEqual([]);
+    const outlineWarn = outlineMiss.warnings.find(
+      (w) => w.code === 'NO_KEYWORD_MATCH',
+    );
+    expect(outlineWarn).toBeDefined();
+    expect(outlineWarn?.message).toContain('Archive Notes');
+    expect(outlineWarn?.message).toContain('read_entry_sections(keyword=...)');
+
+    // 2. read_entry_sections(keyword) zero-match emits NO_KEYWORD_MATCH with available sections
+    const readMiss = await service.readEntrySections({
+      title: 'Citation Heavy Chronicle',
+      source: 'fandom',
+      keyword: 'NonexistentBodyToken',
+    });
+    expect(validators.read(readMiss)).toBe(true);
+    const readMissWarn = readMiss.warnings.find(
+      (w) => w.code === 'NO_KEYWORD_MATCH',
+    );
+    expect(readMissWarn).toBeDefined();
+    expect(readMissWarn?.message).toContain('s1:Archive Notes');
+    expect(readMissWarn?.message).toContain('s2:Long Chronicle');
+
+    // 3. Citations-only byte trim clearly tells caller that section text is complete
+    const citeTrimmed = await service.readEntrySections({
+      title: 'Citation Heavy Chronicle',
+      source: 'fandom',
+      section_ids: ['s1'],
+      include_citations: true,
+      max_bytes: 2_600,
+    });
+    expect(validators.read(citeTrimmed)).toBe(true);
+    expect(citeTrimmed.data?.token_budget.truncated).toBe(true);
+    expect(citeTrimmed.data?.sections[0]?.content).toContain(
+      'Complete short body text that fits cleanly',
+    );
+    expect(citeTrimmed.data?.sections[0]?.truncated).toBe(false);
+    const citeTrimWarn = citeTrimmed.warnings.find(
+      (w) => w.code === 'CONTENT_TRUNCATED_BY_BUDGET',
+    );
+    expect(citeTrimWarn?.message).toContain('Section text is complete');
+
+    // 4. Multi-block single section hitting max_bytes emits block-level next_cursor & resumes cleanly
+    const multiBlockPage1 = await service.readEntrySections({
+      title: 'Citation Heavy Chronicle',
+      source: 'fandom',
+      section_ids: ['s2'],
+      include_citations: false,
+      max_bytes: 2_048,
+    });
+    expect(validators.read(multiBlockPage1)).toBe(true);
+    expect(multiBlockPage1.data?.token_budget.truncated).toBe(true);
+    expect(multiBlockPage1.data?.pagination.has_more).toBe(true);
+    expect(multiBlockPage1.data?.pagination.next_cursor).toBeTruthy();
+    const multiBlockPage2 = await service.readEntrySections({
+      title: 'Citation Heavy Chronicle',
+      source: 'fandom',
+      cursor: multiBlockPage1.data!.pagination.next_cursor!,
+      include_citations: false,
+      max_bytes: 2_048,
+    });
+    expect(validators.read(multiBlockPage2)).toBe(true);
+    expect(multiBlockPage2.data?.sections[0]?.content).not.toBe(
+      multiBlockPage1.data?.sections[0]?.content,
+    );
+
+    // 5. BWIKI read failure while Fandom is healthy appends alternate-source switch hint
+    const bwikiBlocked = await service.readEntrySections({
+      title: '虚构词条',
+      source: 'bwiki',
+      section_ids: ['__lead__'],
+    });
+    expect(validators.read(bwikiBlocked)).toBe(true);
+    expect(bwikiBlocked.error?.code).toBe('WAF_BLOCKED');
+    expect(bwikiBlocked.error?.message).toContain('source="fandom"');
+
+    // 6. Stateless JSON CLI subcommands (search / outline / read / relations + invalid flag handling)
+    const runJsonCli = async (argv: string[]) => {
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const code = await runCli(
+        argv,
+        {
+          stdout: (line) => stdout.push(line),
+          stderr: (line) => stderr.push(line),
+        },
+        () => service,
+      );
+      return { code, stdout: stdout.join('\n'), stderr: stderr.join('\n') };
+    };
+
+    const cliSearch = await runJsonCli([
+      'search',
+      'Silverpine',
+      'Observer',
+      '--lang',
+      'en',
+      '--limit',
+      '5',
+      '--json',
+    ]);
+    expect(cliSearch.code).toBe(0);
+    const cliSearchJson = JSON.parse(cliSearch.stdout) as SearchLoreOutput;
+    expect(validators.search(cliSearchJson)).toBe(true);
+    expect(cliSearchJson.data?.results[0]?.title).toBe('Silverpine Observer');
+
+    const cliOutline = await runJsonCli([
+      'outline',
+      'Silverpine Observer',
+      '--source=fandom',
+      '--filter',
+      'History',
+      '--json',
+    ]);
+    expect(cliOutline.code).toBe(0);
+    const cliOutlineJson = JSON.parse(cliOutline.stdout) as GetEntryOutlineOutput;
+    expect(validators.outline(cliOutlineJson)).toBe(true);
+    expect(cliOutlineJson.data?.sections[0]?.heading).toBe('History');
+
+    const cliRead = await runJsonCli([
+      'read',
+      'Silverpine Observer',
+      '--source',
+      'fandom',
+      '--heading',
+      'History',
+      '--change-history',
+      '--json',
+    ]);
+    expect(cliRead.code).toBe(0);
+    const cliReadJson = JSON.parse(cliRead.stdout) as ReadEntrySectionsOutput;
+    expect(validators.read(cliReadJson)).toBe(true);
+    expect(cliReadJson.data?.sections[0]?.heading).toBe('History');
+    expect(cliReadJson.data?.change_history).toHaveLength(2);
+
+    const cliRelations = await runJsonCli([
+      'relations',
+      'Silverpine Observer',
+      '--lang',
+      'en',
+      '--limit',
+      '5',
+      '--json',
+    ]);
+    expect(cliRelations.code).toBe(0);
+    const cliRelationsJson = JSON.parse(
+      cliRelations.stdout,
+    ) as FindLoreRelationsOutput;
+    expect(validators.relations(cliRelationsJson)).toBe(true);
+    expect(cliRelationsJson.data?.entity).toBe('Silverpine Observer');
+
+    // Invalid CLI flag & missing read selector return structured INVALID_INPUT JSON (exit 1)
+    const cliBadFlag = await runJsonCli(['search', 'Test', '--unknown-flag']);
+    expect(cliBadFlag.code).toBe(1);
+    const cliBadFlagJson = JSON.parse(cliBadFlag.stdout) as SearchLoreOutput;
+    expect(cliBadFlagJson.error?.code).toBe('INVALID_INPUT');
+
+    const cliMissingSelector = await runJsonCli([
+      'read',
+      'Silverpine Observer',
+      '--source',
+      'fandom',
+    ]);
+    expect(cliMissingSelector.code).toBe(1);
+    const cliMissingSelJson = JSON.parse(
+      cliMissingSelector.stdout,
+    ) as ReadEntrySectionsOutput;
+    expect(cliMissingSelJson.error?.code).toBe('INVALID_INPUT');
+    expect(cliMissingSelJson.error?.message).toContain('section_ids');
+
+    // 7. Guardrail assertions on updated SERVER_INSTRUCTIONS and SKILL.md
+    expect(SERVER_INSTRUCTIONS).toContain('<=2 per batch');
+    expect(SERVER_INSTRUCTIONS).toContain('back-translate');
+    const skillRaw = fs.readFileSync(
+      path.resolve(__dirname, '../skills/lore-research/SKILL.md'),
+      'utf8',
+    );
+    expect(skillRaw).toContain('imaginary-codex search');
+    expect(skillRaw).toContain('soft stop at 5 calls');
+    expect(skillRaw).toContain('Zero English-to-Chinese Back-Translation');
+  });
 });

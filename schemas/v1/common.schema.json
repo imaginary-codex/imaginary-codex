@@ -63,7 +63,8 @@
         "CACHE_MEMORY_FALLBACK_ACTIVE",
         "NO_SEARCH_MATCH",
         "NO_KEYWORD_MATCH",
-        "SHORT_ENTRY_BODY_IN_SUBSECTION"
+        "SHORT_ENTRY_BODY_IN_SUBSECTION",
+        "QUERY_TERMS_DROPPED"
       ],
       "description": "Standardized non-fatal warning code."
     },

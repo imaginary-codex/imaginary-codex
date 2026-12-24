@@ -87,6 +87,8 @@ const FANDOM_NOISE_SUBPAGE_PATTERNS: Array<{
 interface MediaWikiSearchItem {
   title?: string;
   snippet?: string;
+  sectionsnippet?: string;
+  titlesnippet?: string;
   timestamp?: string;
 }
 
@@ -441,6 +443,7 @@ export class FandomProvider implements LoreProvider {
       list: 'search',
       srnamespace: 0,
       srlimit: fetchLimit,
+      srprop: 'snippet|timestamp|sectionsnippet|titlesnippet',
       srsearch: cleanQuery,
     });
 
@@ -455,10 +458,12 @@ export class FandomProvider implements LoreProvider {
       if (isFandomNoiseTitle(title, cleanQuery)) {
         continue;
       }
+      const rawSnippet =
+        item.snippet || item.sectionsnippet || item.titlesnippet || '';
       results.push({
         title,
         url: buildFandomPageUrl(title),
-        snippet: stripSnippetHtml(item.snippet ?? ''),
+        snippet: stripSnippetHtml(rawSnippet),
         source_site: 'fandom',
         language: 'en',
         revision_id: null,

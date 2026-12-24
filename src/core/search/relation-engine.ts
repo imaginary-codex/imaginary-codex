@@ -1432,6 +1432,19 @@ export class LoreRelationEngine {
         (bwikiEnabled && !fandomEnabled ? bwikiLastError : null) ??
         (fandomEnabled && !bwikiEnabled ? fandomLastError : null);
 
+      const altHint =
+        bwikiEnabled &&
+        !fandomEnabled &&
+        configAllowsFandom &&
+        this.circuitBreaker.getSnapshot('fandom').state !== 'OPEN'
+          ? ' Fandom is healthy—switch immediately to lang="both" or lang="en" instead of retrying BWIKI.'
+          : fandomEnabled &&
+              !bwikiEnabled &&
+              configAllowsBwiki &&
+              this.circuitBreaker.getSnapshot('bwiki_api').state !== 'OPEN'
+            ? ' BWIKI is healthy—switch immediately to lang="both" or lang="zh" instead of retrying Fandom.'
+            : '';
+
       return createEnvelope<FindLoreRelationsData, 'find_lore_relations'>({
         tool: 'find_lore_relations',
         degraded: true,
@@ -1442,7 +1455,7 @@ export class LoreRelationEngine {
           ? {
               code: singleError.code,
               source: singleError.source,
-              message: singleError.message,
+              message: `${singleError.message}${altHint}`,
               retryable: singleError.retryable,
               ...(singleError.retryAfterSeconds !== undefined
                 ? { retry_after_seconds: singleError.retryAfterSeconds }

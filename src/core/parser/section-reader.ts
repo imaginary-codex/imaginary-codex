@@ -29,7 +29,10 @@ export const SHORT_ENTRY_TOTAL_MAX_TOKENS = 600;
 
 const KEYWORD_CONTEXT_RADIUS_LINES = 3;
 const MAX_SINGLE_LINE_CHARS_FOR_WINDOW = 420;
-const ENVELOPE_OVERHEAD_RESERVE_BYTES = 420;
+
+function computeEnvelopeOverheadReserveBytes(maxBytes: number): number {
+  return Math.min(640, Math.max(360, Math.floor(maxBytes * 0.05)));
+}
 
 const SHORT_ENTRY_NON_BODY_HEADING_PATTERN =
   /^(?:gallery|other languages|references|navigation|external links?|video guides?|soundtracks?|change history|see also|trivia|notes?|how to obtain|obtain|availability|画廊|图集|多语言|其他语言|参考资料|参考文献|参考|导航|实装记录|更新记录|版本记录|更新日志|历史变更|版本沿革|文本修改|修改记录|历史版本|\d+\.\d+(?:\.\d+)?版本(?:改动|更新|调整)|相关词条|注记|注释|彩蛋|杂谈|花絮|琐事|琐闻|备注|获取|获取方式|获取途径|基本信息|基础信息|属性|详细面板|突破材料|推荐角色|目录)$/i;
@@ -521,10 +524,11 @@ function detectShortEntryBodySubsections(page: ParsedPage): ParsedSection[] {
  */
 function estimateDataBytesWithEnvelopeReserve(
   data: ReadEntrySectionsData,
+  maxBytes: number,
 ): number {
   return (
     Buffer.byteLength(JSON.stringify(data), 'utf8') +
-    ENVELOPE_OVERHEAD_RESERVE_BYTES
+    computeEnvelopeOverheadReserveBytes(maxBytes)
   );
 }
 
@@ -551,7 +555,7 @@ export function readParsedEntrySections(
 
   if (!hasSectionIds && !hasSectionHeadings && !hasKeyword && !hasCursor) {
     throw new SectionReaderInputError(
-      'Provide at least one of `section_ids`, `section_headings`, `keyword`, or `cursor`. Call `get_entry_outline` first to inspect available sections.',
+      'Missing required section selector: provide at least one of `section_ids` (e.g. ["__lead__"] or ["s1"]), `section_headings` (e.g. ["History"]), `keyword`, or `cursor`. Use `section_ids: ["__lead__"]` for an entry overview or call `get_entry_outline` first.',
     );
   }
 
@@ -627,9 +631,15 @@ export function readParsedEntrySections(
   const warnings: WarningItem[] = [];
 
   const returnedSections: SectionContentItem[] = [];
-  // Tracks cursor coordinates for each emitted section/window so final byte-guard drops
-  // can still emit an exact resumption `next_cursor` instead of silently losing sections.
-  const returnedSectionCursors: Array<{ si: number; bo: number }> = [];
+  // Tracks cursor coordinates & source blocks for each emitted section/window so final byte-guard
+  // drops or trims can still emit an exact resumption `next_cursor` instead of silently losing text.
+  const returnedSectionCursors: Array<{
+    si: number;
+    bo: number;
+    blocks?: string[];
+    totalBlocks?: number;
+    totalSections?: number;
+  }> = [];
   let requestedSectionIdsForCursor: string[] | undefined = effectiveSectionIds;
   let estimatedReturned = 0;
   let truncated = false;
@@ -643,7 +653,7 @@ export function readParsedEntrySections(
   // Approximate remaining byte budget available for section content while building chunks
   // (exclude trimmable `change_history` here so section body gets priority; final guard trims change_history first).
   const basePayloadOverhead =
-    ENVELOPE_OVERHEAD_RESERVE_BYTES +
+    computeEnvelopeOverheadReserveBytes(maxBytes) +
     Buffer.byteLength(
       JSON.stringify({
         entry_id: page.entry_id,
@@ -675,10 +685,14 @@ export function readParsedEntrySections(
     const startWindowIdx = cursorState?.bo ?? 0;
 
     if (windows.length === 0) {
+      const sampleHeadings = page.sections
+        .slice(0, 8)
+        .map((s) => `${s.section_id}:${s.heading}`)
+        .join(', ');
       warnings.push({
         code: 'NO_KEYWORD_MATCH',
         source: page.source_site,
-        message: `No lines matched keyword "${effectiveKeyword}" in "${page.canonical_title}"${effectiveSectionIds?.length ? ` (scoped to ${effectiveSectionIds.join(', ')})` : ''}. Try shorter or alternate terms, or inspect get_entry_outline.`,
+        message: `No lines matched keyword "${effectiveKeyword}" in "${page.canonical_title}"${effectiveSectionIds?.length ? ` (scoped to ${effectiveSectionIds.join(', ')})` : ''}. Available sections (${page.sections.length} total): ${sampleHeadings}. Pick a section_id/section_heading directly or try an alternate term instead of retrying the same keyword.`,
       });
       keywordMatchInfo = {
         query: effectiveKeyword,
@@ -949,7 +963,13 @@ export function readParsedEntrySections(
           citation_ids: sec.citation_ids,
           internal_links: projectLinks(sec),
         });
-        returnedSectionCursors.push({ si: sIdx, bo: firstBlockIdx });
+        returnedSectionCursors.push({
+          si: sIdx,
+          bo: firstBlockIdx,
+          blocks: selectedBlocks,
+          totalBlocks: blocks.length,
+          totalSections: targetSections.length,
+        });
         estimatedReturned += actualTokens;
         accumulatedContentBytes += sectionBytes;
       }
@@ -1042,15 +1062,17 @@ export function readParsedEntrySections(
   });
 
   // Final full-payload byte guard (covers citations, internal_links if enabled, change_history & metadata)
+  let trimmedMetadataOnly = false;
   let data = buildData(0);
-  if (estimateDataBytesWithEnvelopeReserve(data) > maxBytes) {
+  if (estimateDataBytesWithEnvelopeReserve(data, maxBytes) > maxBytes) {
+    const hadBodyTruncationBeforeGuard = truncated;
     truncated = true;
     truncatedByBytes = true;
 
     // 1. Trim trailing citations first (keeps section body intact where possible)
     while (
       citations.length > 0 &&
-      estimateDataBytesWithEnvelopeReserve(buildData(0)) > maxBytes
+      estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) > maxBytes
     ) {
       citations = citations.slice(0, citations.length - 1);
     }
@@ -1058,7 +1080,7 @@ export function readParsedEntrySections(
     // 1b. Trim trailing change_history entries before dropping or emptying sections
     while (
       changeHistory.length > 0 &&
-      estimateDataBytesWithEnvelopeReserve(buildData(0)) > maxBytes
+      estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) > maxBytes
     ) {
       changeHistory = changeHistory.slice(0, changeHistory.length - 1);
     }
@@ -1066,7 +1088,7 @@ export function readParsedEntrySections(
     // 2. If internal_links were explicitly requested and still over budget, trim trailing links
     if (
       includeInternalLinks &&
-      estimateDataBytesWithEnvelopeReserve(buildData(0)) > maxBytes
+      estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) > maxBytes
     ) {
       for (let idx = returnedSections.length - 1; idx >= 0; idx--) {
         const sec = returnedSections[idx];
@@ -1074,10 +1096,17 @@ export function readParsedEntrySections(
           continue;
         }
         sec.internal_links = [];
-        if (estimateDataBytesWithEnvelopeReserve(buildData(0)) <= maxBytes) {
+        if (estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) <= maxBytes) {
           break;
         }
       }
+    }
+
+    if (
+      !hadBodyTruncationBeforeGuard &&
+      estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) <= maxBytes
+    ) {
+      trimmedMetadataOnly = true;
     }
 
     // 3. If still over budget, drop trailing sections (keeping at least 1 section)
@@ -1085,7 +1114,7 @@ export function readParsedEntrySections(
     let earliestDroppedCursor: { si: number; bo: number } | null = null;
     while (
       returnedSections.length > 1 &&
-      estimateDataBytesWithEnvelopeReserve(buildData(0)) > maxBytes
+      estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) > maxBytes
     ) {
       const removed = returnedSections.pop();
       const droppedPos = returnedSectionCursors.pop();
@@ -1116,23 +1145,59 @@ export function readParsedEntrySections(
       });
     }
 
-    // 4. If single remaining section still exceeds maxBytes, slice its content cleanly
+    // 4. If single remaining section still exceeds maxBytes, drop trailing blocks first
+    // (preserving an exact block-level next_cursor) before slicing block 0 in place.
     if (
       returnedSections.length === 1 &&
-      estimateDataBytesWithEnvelopeReserve(buildData(0)) > maxBytes
+      estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) > maxBytes
     ) {
       const only = returnedSections[0]!;
-      const excess =
-        estimateDataBytesWithEnvelopeReserve(buildData(0)) - maxBytes;
-      const currentContentBytes = Buffer.byteLength(
-        JSON.stringify(only.content),
-        'utf8',
-      );
-      const targetContentBytes = Math.max(0, currentContentBytes - excess - 64);
-      only.content = sliceTextToByteBudget(only.content, targetContentBytes);
-      only.estimated_tokens = estimateTokens(only.content);
-      only.truncated = true;
-      estimatedReturned = only.estimated_tokens;
+      const onlyMeta = returnedSectionCursors[0];
+      if (
+        windowMode !== 'keyword_window' &&
+        onlyMeta?.blocks &&
+        onlyMeta.blocks.length > 1
+      ) {
+        const keptBlocks = [...onlyMeta.blocks];
+        while (
+          keptBlocks.length > 1 &&
+          estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) > maxBytes
+        ) {
+          keptBlocks.pop();
+          only.content = keptBlocks.join('\n\n');
+          only.estimated_tokens = estimateTokens(only.content);
+          only.truncated = true;
+          estimatedReturned = only.estimated_tokens;
+        }
+        if (keptBlocks.length < onlyMeta.blocks.length) {
+          hasMore = true;
+          nextCursor = encodeCursor({
+            v: 1,
+            e: page.entry_id,
+            r: page.revision_id,
+            m: windowMode,
+            ...(requestedSectionIdsForCursor
+              ? { s: requestedSectionIdsForCursor }
+              : {}),
+            si: onlyMeta.si,
+            bo: onlyMeta.bo + keptBlocks.length,
+          });
+        }
+      }
+
+      if (estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) > maxBytes) {
+        const excess =
+          estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) - maxBytes;
+        const currentContentBytes = Buffer.byteLength(
+          JSON.stringify(only.content),
+          'utf8',
+        );
+        const targetContentBytes = Math.max(0, currentContentBytes - excess - 64);
+        only.content = sliceTextToByteBudget(only.content, targetContentBytes);
+        only.estimated_tokens = estimateTokens(only.content);
+        only.truncated = true;
+        estimatedReturned = only.estimated_tokens;
+      }
     }
 
     if (keywordMatchInfo) {
@@ -1145,16 +1210,17 @@ export function readParsedEntrySections(
   }
 
   if (truncated) {
+    const budgetLabel = truncatedByBytes
+      ? `${maxBytes}-byte / ${appliedCap}-token`
+      : `${appliedCap}-token`;
     warnings.push({
       code: 'CONTENT_TRUNCATED_BY_BUDGET',
       source: page.source_site,
-      message: truncatedByBytes
-        ? hasMore
-          ? `Returned payload reached the ${maxBytes}-byte / ${appliedCap}-token budget and was truncated. Pass pagination.next_cursor to read the next window.`
-          : `Returned payload reached the ${maxBytes}-byte budget and was trimmed (set include_citations=false or adjust max_bytes if needed).`
-        : hasMore
-          ? `Returned content reached the ${appliedCap}-token budget and was truncated. Pass pagination.next_cursor to read the next window.`
-          : `Returned content reached the ${appliedCap}-token budget and was truncated.`,
+      message: hasMore
+        ? `Returned payload reached the ${budgetLabel} budget and was truncated. Pass pagination.next_cursor to read the next window.`
+        : trimmedMetadataOnly
+          ? `Section text is complete; trailing citations/metadata were trimmed to stay within the ${maxBytes}-byte budget (set include_citations=false to preserve more budget).`
+          : `Single section or keyword window exceeded the ${budgetLabel} budget and was truncated in place. Narrow with a more specific keyword, or retry with include_citations=false and higher max_bytes (up to ${HARD_MAX_BYTES_CAP}).`,
     });
   }
 

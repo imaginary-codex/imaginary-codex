@@ -121,7 +121,7 @@ export function validateReadEntrySectionsInput(
     return {
       ok: false,
       message:
-        'Provide at least one of `section_ids`, `section_headings`, `keyword`, or `cursor`. Call `get_entry_outline` first to select specific sections.',
+        'Missing required section selector: provide at least one of `section_ids` (e.g. ["__lead__"] or ["s1"]), `section_headings` (e.g. ["History"]), `keyword`, or `cursor`. Use `section_ids: ["__lead__"]` for an entry overview or call `get_entry_outline` first.',
     };
   }
   return { ok: true, value: data };

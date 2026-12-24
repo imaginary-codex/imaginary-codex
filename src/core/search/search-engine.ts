@@ -1464,14 +1464,48 @@ export class LoreSearchEngine {
     ) {
       const bwikiApiSnap = this.circuitBreaker.getSnapshot('bwiki_api');
       const bwikiPageSnap = this.circuitBreaker.getSnapshot('bwiki_page');
-      if (
-        bwikiEnabled &&
-        !fandomEnabled &&
-        bwikiApiFailed &&
-        !bwikiPageFailed &&
-        bwikiApiSnap.state === 'OPEN' &&
-        bwikiPageSnap.state !== 'OPEN'
-      ) {
+      const fandomSnap = this.circuitBreaker.getSnapshot('fandom');
+      const fandomConfiguredHealthy =
+        configAllowsFandom && fandomSnap.state !== 'OPEN';
+      const bwikiConfiguredHealthy =
+        configAllowsBwiki &&
+        (bwikiApiSnap.state !== 'OPEN' || bwikiPageSnap.state !== 'OPEN');
+
+      if (bwikiEnabled && !fandomEnabled) {
+        const bwikiCooldownActive =
+          bwikiApiSnap.state === 'OPEN' || bwikiPageSnap.state === 'OPEN';
+        if (bwikiCooldownActive || fandomConfiguredHealthy) {
+          const retryAfter = Math.max(
+            bwikiApiSnap.state === 'OPEN' ? bwikiApiSnap.retryAfterSeconds : 0,
+            bwikiPageSnap.state === 'OPEN' ? bwikiPageSnap.retryAfterSeconds : 0,
+          );
+          const cdnNote =
+            bwikiPageSnap.state !== 'OPEN'
+              ? ' Direct BWIKI CDN page reads (get_entry_outline / read_entry_sections) remain available.'
+              : '';
+          const altNote = fandomConfiguredHealthy
+            ? ' Fandom is healthy—switch immediately to lang="both" or lang="en" instead of retrying BWIKI.'
+            : '';
+          return createEnvelope<SearchLoreData, 'search_lore'>({
+            tool: 'search_lore',
+            degraded: true,
+            sources_queried: sourcesQueried,
+            sources_skipped: sourcesSkipped,
+            warnings,
+            error: {
+              code: 'RATE_LIMITED_COOLDOWN',
+              source: 'bwiki',
+              message: `BWIKI is currently in cooldown (${retryAfter}s remaining) and no exact cached/CDN page matched "${normalizedQuery}".${cdnNote}${altNote}`,
+              retryable: true,
+              retry_after_seconds: retryAfter,
+            },
+            data: null,
+          });
+        }
+      }
+
+      if (fandomEnabled && !bwikiEnabled && bwikiConfiguredHealthy) {
+        const isCooldown = fandomSnap.state === 'OPEN';
         return createEnvelope<SearchLoreData, 'search_lore'>({
           tool: 'search_lore',
           degraded: true,
@@ -1479,11 +1513,13 @@ export class LoreSearchEngine {
           sources_skipped: sourcesSkipped,
           warnings,
           error: {
-            code: 'RATE_LIMITED_COOLDOWN',
-            source: 'bwiki',
-            message: `BWIKI API search is in cooldown (${bwikiApiSnap.retryAfterSeconds}s remaining) and no exact CDN page matched "${normalizedQuery}". Direct CDN reads (get_entry_outline / read_entry_sections) and exact-title search_lore remain available; or switch to lang="both" if Fandom is reachable.`,
+            code: isCooldown ? 'RATE_LIMITED_COOLDOWN' : 'SOURCE_TIMEOUT',
+            source: 'fandom',
+            message: `Fandom is temporarily unavailable${isCooldown ? ` (${fandomSnap.retryAfterSeconds}s cooldown)` : ''}. BWIKI is healthy—switch immediately to lang="both" or lang="zh" instead of retrying Fandom.`,
             retryable: true,
-            retry_after_seconds: bwikiApiSnap.retryAfterSeconds,
+            ...(isCooldown
+              ? { retry_after_seconds: fandomSnap.retryAfterSeconds }
+              : {}),
           },
           data: null,
         });
@@ -1779,6 +1815,29 @@ export class LoreSearchEngine {
         : aliasMatched !== null
           ? 'alias_redirect'
           : 'direct_title_only';
+
+    // Warn explicitly when `multiword_split` dropped substantive entity terms (e.g. `派蒙 伊斯塔露` -> `伊斯塔露`)
+    if (
+      fallbackApplied.type === 'multiword_split' &&
+      droppedTerms.length > 0 &&
+      mergedResults.length > 0
+    ) {
+      const droppedContentTerms = droppedTerms.filter((t) => {
+        const lower = t.toLowerCase();
+        return (
+          t.length >= 2 &&
+          !MULTIWORD_STOPWORDS.has(lower) &&
+          !CONCEPT_SUFFIX_LIST.includes(t) &&
+          !NATURAL_LANGUAGE_QUESTION_PATTERN.test(t)
+        );
+      });
+      if (droppedContentTerms.length > 0) {
+        addWarning({
+          code: 'QUERY_TERMS_DROPPED',
+          message: `Query "${rawQuery}" was narrowed to "${effectiveQuery}" (dropped terms: ${droppedContentTerms.join(', ')}). Results only match "${effectiveQuery}" and do NOT confirm a link with dropped terms; call find_lore_relations(entity, co_entity) to verify co-occurrence.`,
+        });
+      }
+    }
 
     // Zero-match structured diagnostics (IMP-02)
     let zeroMatchDiagnostics: ZeroMatchDiagnostics | null = null;

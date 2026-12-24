@@ -63,6 +63,7 @@ export const WARNING_CODES = [
   'NO_SEARCH_MATCH',
   'NO_KEYWORD_MATCH',
   'SHORT_ENTRY_BODY_IN_SUBSECTION',
+  'QUERY_TERMS_DROPPED',
 ] as const;
 
 export type WarningCode = (typeof WARNING_CODES)[number];
