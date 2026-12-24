@@ -1532,10 +1532,10 @@ describe('Phase 2B: LoreSearchEngine 5-tier priority pipeline & cross-language a
       }
       if (req.url.includes('/ys/api.php')) {
         const q = new URL(req.url).searchParams.get('srsearch') ?? '';
-        if (q === '银松守望者') {
+        if (q === '银松守望者' || q === '银松守望者古国') {
           return jsonResponse({
             query: {
-              search: [{ title: '银松守望者', snippet: '虚构角色词条。' }],
+              search: [{ title: q, snippet: '虚构角色词条。' }],
             },
           });
         }
@@ -1601,7 +1601,7 @@ describe('Phase 2B: LoreSearchEngine 5-tier priority pipeline & cross-language a
     expect(dropWarn?.message).toContain('find_lore_relations');
     expect(validateSearchOutput(droppedEntityRes)).toBe(true);
 
-    // 4. Stripping a pure concept suffix (`银松守望者身份` -> `银松守望者`) does NOT spam QUERY_TERMS_DROPPED
+    // 4. Stripping a pure concept suffix (`银松守望者身份` or `银松守望者的身世`) does NOT spam QUERY_TERMS_DROPPED
     const conceptSuffixRes = await engineZh.search({
       query: '银松守望者身份',
       lang: 'zh',
@@ -1613,5 +1613,45 @@ describe('Phase 2B: LoreSearchEngine 5-tier priority pipeline & cross-language a
       conceptSuffixRes.warnings.some((w) => w.code === 'QUERY_TERMS_DROPPED'),
     ).toBe(false);
     expect(validateSearchOutput(conceptSuffixRes)).toBe(true);
+
+    const possessiveConceptRes = await engineZh.search({
+      query: '银松守望者古国的历史',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(possessiveConceptRes.error).toBeNull();
+    expect(possessiveConceptRes.data?.dropped_terms).toEqual(['的历史']);
+    expect(
+      possessiveConceptRes.warnings.some(
+        (w) => w.code === 'QUERY_TERMS_DROPPED',
+      ),
+    ).toBe(false);
+    expect(validateSearchOutput(possessiveConceptRes)).toBe(true);
+
+    // 5. Non-cooldown BWIKI failure (circuit CLOSED) while Fandom healthy returns SOURCE_TIMEOUT (NOT RATE_LIMITED_COOLDOWN 0s)
+    const nonCdCircuit = new SessionCircuitBreaker({ clock });
+    const nonCdTransport = new MockTransport((req) => {
+      if (req.url.includes('/ys/api.php')) {
+        return jsonResponse({ error: { code: 'internal_api_error', info: 'temporary error' } });
+      }
+      return htmlResponse('Not found', 404);
+    });
+    const nonCdHttp = new CompliantHttpClient({ transport: nonCdTransport });
+    const nonCdEngine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: nonCdHttp, circuitBreaker: nonCdCircuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: nonCdHttp, circuitBreaker: nonCdCircuit, clock }),
+      circuitBreaker: nonCdCircuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'both',
+      clock,
+    });
+    const nonCdRes = await nonCdEngine.search({
+      query: '雾钟回廊',
+      lang: 'zh',
+    });
+    expect(nonCdRes.error?.code).toBe('SOURCE_TIMEOUT');
+    expect(nonCdRes.error?.retry_after_seconds).toBeUndefined();
+    expect(nonCdRes.error?.message).toContain('lang="both"');
+    expect(validateSearchOutput(nonCdRes)).toBe(true);
   });
 });

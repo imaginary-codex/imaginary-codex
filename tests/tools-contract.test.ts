@@ -1477,11 +1477,27 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
     expect(validators.relations(cliRelationsJson)).toBe(true);
     expect(cliRelationsJson.data?.entity).toBe('Silverpine Observer');
 
-    // Invalid CLI flag & missing read selector return structured INVALID_INPUT JSON (exit 1)
+    // Invalid CLI flag, single-dash flag, empty list flag & missing read selector return structured INVALID_INPUT JSON (exit 1)
     const cliBadFlag = await runJsonCli(['search', 'Test', '--unknown-flag']);
     expect(cliBadFlag.code).toBe(1);
     const cliBadFlagJson = JSON.parse(cliBadFlag.stdout) as SearchLoreOutput;
     expect(cliBadFlagJson.error?.code).toBe('INVALID_INPUT');
+
+    const cliShortFlag = await runJsonCli(['search', 'Test', '-l', 'en']);
+    expect(cliShortFlag.code).toBe(1);
+    expect(
+      (JSON.parse(cliShortFlag.stdout) as SearchLoreOutput).error?.code,
+    ).toBe('INVALID_INPUT');
+
+    const cliEmptyList = await runJsonCli(['search', 'Test', '--types', '']);
+    expect(cliEmptyList.code).toBe(1);
+    expect(
+      (JSON.parse(cliEmptyList.stdout) as SearchLoreOutput).error?.code,
+    ).toBe('INVALID_INPUT');
+
+    const cliSubHelp = await runJsonCli(['search', '--help']);
+    expect(cliSubHelp.code).toBe(0);
+    expect(cliSubHelp.stdout).toContain('Stateless JSON CLI Subcommands');
 
     const cliMissingSelector = await runJsonCli([
       'read',
@@ -1498,13 +1514,14 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
 
     // 7. Guardrail assertions on updated SERVER_INSTRUCTIONS and SKILL.md
     expect(SERVER_INSTRUCTIONS).toContain('<=2 per batch');
+    expect(SERVER_INSTRUCTIONS).toContain('NEVER exceed 7 total calls');
     expect(SERVER_INSTRUCTIONS).toContain('back-translate');
     const skillRaw = fs.readFileSync(
       path.resolve(__dirname, '../skills/lore-research/SKILL.md'),
       'utf8',
     );
     expect(skillRaw).toContain('imaginary-codex search');
-    expect(skillRaw).toContain('soft stop at 5 calls');
+    expect(skillRaw).toContain('NEVER exceed 7 total calls');
     expect(skillRaw).toContain('Zero English-to-Chinese Back-Translation');
   });
 });

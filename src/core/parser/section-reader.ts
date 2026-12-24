@@ -164,7 +164,7 @@ export function resolveSectionIdByHeading(
 
 function getSectionBlocks(section: ParsedSection): string[] {
   if (section.blocks.length > 0) {
-    return section.blocks;
+    return section.blocks.filter(Boolean);
   }
   if (section.content.trim().length === 0) {
     return [];
@@ -637,8 +637,6 @@ export function readParsedEntrySections(
     si: number;
     bo: number;
     blocks?: string[];
-    totalBlocks?: number;
-    totalSections?: number;
   }> = [];
   let requestedSectionIdsForCursor: string[] | undefined = effectiveSectionIds;
   let estimatedReturned = 0;
@@ -967,8 +965,6 @@ export function readParsedEntrySections(
           si: sIdx,
           bo: firstBlockIdx,
           blocks: selectedBlocks,
-          totalBlocks: blocks.length,
-          totalSections: targetSections.length,
         });
         estimatedReturned += actualTokens;
         accumulatedContentBytes += sectionBytes;
@@ -1123,9 +1119,6 @@ export function readParsedEntrySections(
       }
       if (removed) {
         estimatedReturned = Math.max(0, estimatedReturned - removed.estimated_tokens);
-      }
-      if (includeCitations && citations.length > 0) {
-        citations = collectReferencedCitations(page, returnedSections);
       }
     }
 

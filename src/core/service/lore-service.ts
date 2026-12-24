@@ -398,18 +398,27 @@ export class LoreService {
       }
       if (droppedSectionIds.length > 0) {
         droppedSectionIds.reverse();
+        // Invalidate stale cursor if trailing sections ahead of it were popped,
+        // and sync keyword_match_info counts so metadata stays internally consistent.
+        data.pagination.has_more = false;
+        data.pagination.next_cursor = null;
+        if (data.keyword_match_info) {
+          data.keyword_match_info.windows_returned = data.sections.length;
+          data.keyword_match_info.truncated = true;
+        }
         const dropNote = `Dropped trailing sections [${droppedSectionIds.join(', ')}] to stay within the ${maxBytes}-byte envelope budget; request them directly via section_ids if needed.`;
         const existingTruncWarning = envelope.warnings.find(
           (w) => w.code === 'CONTENT_TRUNCATED_BY_BUDGET',
         );
         if (existingTruncWarning) {
-          existingTruncWarning.message = `${existingTruncWarning.message} ${dropNote}`;
-        } else {
-          envelope.warnings.push({
-            code: 'CONTENT_TRUNCATED_BY_BUDGET',
-            source: data.source_site,
-            message: dropNote,
-          });
+          existingTruncWarning.message = dropNote;
+        }
+        // Re-check byte budget in case replacing the warning message nudged total size above maxBytes
+        while (data.sections.length > 1 && measure() > maxBytes) {
+          data.sections.pop();
+          if (data.keyword_match_info) {
+            data.keyword_match_info.windows_returned = data.sections.length;
+          }
         }
       }
       if (data.sections.length > 0 && measure() > maxBytes) {
@@ -528,9 +537,13 @@ export class LoreService {
       const altHealthy =
         this.isSourceConfigured(altSource) &&
         this.circuitBreaker.getSnapshot(altDomain).state !== 'OPEN';
+      const altTitleHint =
+        altSource === 'fandom'
+          ? ' using the English title from bilingual_anchor/cross_lang_titles'
+          : ' using the Chinese title from bilingual_anchor/cross_lang_titles';
       const switchHint =
         isDegraded && altHealthy
-          ? ` Switch immediately to source="${altSource}" instead of retrying "${source}" during cooldown.`
+          ? ` Switch immediately to source="${altSource}"${altTitleHint} instead of retrying "${source}" during cooldown.`
           : '';
       const enrichedMessage = `${err.message}${switchHint}`;
 

@@ -458,12 +458,14 @@ export class FandomProvider implements LoreProvider {
       if (isFandomNoiseTitle(title, cleanQuery)) {
         continue;
       }
-      const rawSnippet =
-        item.snippet || item.sectionsnippet || item.titlesnippet || '';
+      const cleanSnippet =
+        stripSnippetHtml(item.snippet ?? '') ||
+        stripSnippetHtml(item.sectionsnippet ?? '') ||
+        stripSnippetHtml(item.titlesnippet ?? '');
       results.push({
         title,
         url: buildFandomPageUrl(title),
-        snippet: stripSnippetHtml(rawSnippet),
+        snippet: cleanSnippet,
         source_site: 'fandom',
         language: 'en',
         revision_id: null,

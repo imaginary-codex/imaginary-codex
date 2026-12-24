@@ -155,7 +155,7 @@ const CONCEPT_SUFFIX_REGEX = new RegExp(
  * like `派蒙身份` -> `派蒙`, `派蒙是谁` -> `派蒙`, `日月前事原文` -> `日月前事`.
  */
 const STRIPPABLE_CONCEPT_SUFFIX_REGEX =
-  /^([\u3400-\u9FFF·・]{2,8})(身份|身世|关系|剧情|历史|故事|背景|隐喻|结局|真相|台词|语音|对话|考据|原型|出处|来源|命运|实力|能力|原文|词条|介绍|时间线|分析|猜测|假说|伏笔|意义|含义|是谁|在哪|有关|相关|关联)$/;
+  /^([\u3400-\u9FFF·・]{2,8}?)(的?(?:身份|身世|关系|剧情|历史|故事|背景|隐喻|结局|真相|台词|语音|对话|考据|原型|出处|来源|命运|实力|能力|原文|词条|介绍|时间线|分析|猜测|假说|伏笔|意义|含义|是谁|在哪|有关|相关|关联))$/;
 
 const NATURAL_LANGUAGE_QUESTION_PATTERN =
   /[？?]|(?:是什么|为什么|有没有|怎么|哪些|什么样|实装剧情|什么时候)/;
@@ -1239,7 +1239,7 @@ export class LoreSearchEngine {
     }
 
     // Helper: zero-API-quota BWIKI CDN/cache direct-read fallback during `bwiki_api` cooldown
-    // (invoked both when `bwiki_api` was already OPEN and on first-hit 567/429).
+    // (invoked both when `bwiki_api` was already OPEN and on first-hit rate-limit/access-denied).
     const tryCooldownCdnFallback = async (queryForCdn: string): Promise<void> => {
       if (
         bwikiDirectPage ||
@@ -1440,7 +1440,7 @@ export class LoreSearchEngine {
               : {}),
           });
 
-          // Even on the triggering 567/429 call, immediately try zero-API CDN/cache fallback
+          // Even on the triggering rate-limit/access-denied call, immediately try zero-API CDN/cache fallback
           if (isCooldownErr) {
             await tryCooldownCdnFallback(baseBwikiQuery);
           }
@@ -1468,8 +1468,9 @@ export class LoreSearchEngine {
       const fandomConfiguredHealthy =
         configAllowsFandom && fandomSnap.state !== 'OPEN';
       const bwikiConfiguredHealthy =
-        configAllowsBwiki &&
-        (bwikiApiSnap.state !== 'OPEN' || bwikiPageSnap.state !== 'OPEN');
+        configAllowsBwiki && bwikiApiSnap.state !== 'OPEN';
+      const bwikiCdnHealthy =
+        configAllowsBwiki && bwikiPageSnap.state !== 'OPEN';
 
       if (bwikiEnabled && !fandomEnabled) {
         const bwikiCooldownActive =
@@ -1480,7 +1481,7 @@ export class LoreSearchEngine {
             bwikiPageSnap.state === 'OPEN' ? bwikiPageSnap.retryAfterSeconds : 0,
           );
           const cdnNote =
-            bwikiPageSnap.state !== 'OPEN'
+            bwikiCooldownActive && bwikiPageSnap.state !== 'OPEN'
               ? ' Direct BWIKI CDN page reads (get_entry_outline / read_entry_sections) remain available.'
               : '';
           const altNote = fandomConfiguredHealthy
@@ -1493,36 +1494,47 @@ export class LoreSearchEngine {
             sources_skipped: sourcesSkipped,
             warnings,
             error: {
-              code: 'RATE_LIMITED_COOLDOWN',
+              code: bwikiCooldownActive
+                ? 'RATE_LIMITED_COOLDOWN'
+                : 'SOURCE_TIMEOUT',
               source: 'bwiki',
-              message: `BWIKI is currently in cooldown (${retryAfter}s remaining) and no exact cached/CDN page matched "${normalizedQuery}".${cdnNote}${altNote}`,
+              message: bwikiCooldownActive
+                ? `BWIKI is currently in cooldown (${retryAfter}s remaining) and no exact cached/CDN page matched "${normalizedQuery}".${cdnNote}${altNote}`
+                : `BWIKI search temporarily failed for "${normalizedQuery}".${altNote}`,
               retryable: true,
-              retry_after_seconds: retryAfter,
+              ...(bwikiCooldownActive ? { retry_after_seconds: retryAfter } : {}),
             },
             data: null,
           });
         }
       }
 
-      if (fandomEnabled && !bwikiEnabled && bwikiConfiguredHealthy) {
+      if (fandomEnabled && !bwikiEnabled) {
         const isCooldown = fandomSnap.state === 'OPEN';
-        return createEnvelope<SearchLoreData, 'search_lore'>({
-          tool: 'search_lore',
-          degraded: true,
-          sources_queried: sourcesQueried,
-          sources_skipped: sourcesSkipped,
-          warnings,
-          error: {
-            code: isCooldown ? 'RATE_LIMITED_COOLDOWN' : 'SOURCE_TIMEOUT',
-            source: 'fandom',
-            message: `Fandom is temporarily unavailable${isCooldown ? ` (${fandomSnap.retryAfterSeconds}s cooldown)` : ''}. BWIKI is healthy—switch immediately to lang="both" or lang="zh" instead of retrying Fandom.`,
-            retryable: true,
-            ...(isCooldown
-              ? { retry_after_seconds: fandomSnap.retryAfterSeconds }
-              : {}),
-          },
-          data: null,
-        });
+        if (isCooldown || bwikiConfiguredHealthy) {
+          const altNote = bwikiConfiguredHealthy
+            ? ' BWIKI is healthy—switch immediately to lang="both" or lang="zh" instead of retrying Fandom.'
+            : bwikiCdnHealthy
+              ? ' Direct BWIKI CDN page reads (get_entry_outline / read_entry_sections) remain available.'
+              : '';
+          return createEnvelope<SearchLoreData, 'search_lore'>({
+            tool: 'search_lore',
+            degraded: true,
+            sources_queried: sourcesQueried,
+            sources_skipped: sourcesSkipped,
+            warnings,
+            error: {
+              code: isCooldown ? 'RATE_LIMITED_COOLDOWN' : 'SOURCE_TIMEOUT',
+              source: 'fandom',
+              message: `Fandom is temporarily unavailable${isCooldown ? ` (${fandomSnap.retryAfterSeconds}s cooldown)` : ''}.${altNote}`,
+              retryable: true,
+              ...(isCooldown
+                ? { retry_after_seconds: fandomSnap.retryAfterSeconds }
+                : {}),
+            },
+            data: null,
+          });
+        }
       }
 
       return createEnvelope<SearchLoreData, 'search_lore'>({
@@ -1823,11 +1835,12 @@ export class LoreSearchEngine {
       mergedResults.length > 0
     ) {
       const droppedContentTerms = droppedTerms.filter((t) => {
-        const lower = t.toLowerCase();
+        const stem = t.replace(/^的/, '').replace(/[？?。！!]+$/g, '').trim();
+        const lower = stem.toLowerCase();
         return (
-          t.length >= 2 &&
+          stem.length >= 2 &&
           !MULTIWORD_STOPWORDS.has(lower) &&
-          !CONCEPT_SUFFIX_LIST.includes(t) &&
+          !CONCEPT_SUFFIX_LIST.includes(stem) &&
           !NATURAL_LANGUAGE_QUESTION_PATTERN.test(t)
         );
       });

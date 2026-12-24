@@ -78,11 +78,17 @@ function parseCliFlags(
 
   for (let i = 0; i < args.length; i++) {
     const token = args[i]!;
-    if (!token.startsWith('--') || token === '--') {
-      if (token === '--') {
-        positionals.push(...args.slice(i + 1));
-        break;
-      }
+    if (token === '--') {
+      positionals.push(...args.slice(i + 1));
+      break;
+    }
+    if (token.startsWith('-') && !token.startsWith('--') && token.length > 1) {
+      return {
+        ok: false,
+        message: `Unknown flag "${token}". Use long "--flag" options; run "imaginary-codex --help" for valid options.`,
+      };
+    }
+    if (!token.startsWith('--')) {
       positionals.push(token);
       continue;
     }
@@ -144,20 +150,33 @@ function parseIntegerFlag(
   return { ok: true, value: Number.parseInt(raw, 10) };
 }
 
-function splitCommaList(items: string[] | undefined): string[] | undefined {
-  if (!items || items.length === 0) {
-    return undefined;
-  }
+function parseCommaListFlag(
+  values: Map<string, string[]>,
+  flagNames: string[],
+): { ok: true; items?: string[] } | { ok: false; message: string } {
+  let provided = false;
   const out: string[] = [];
-  for (const raw of items) {
-    for (const part of raw.split(',')) {
-      const clean = part.trim();
-      if (clean) {
-        out.push(clean);
+  for (const name of flagNames) {
+    const list = values.get(name);
+    if (!list || list.length === 0) {
+      continue;
+    }
+    provided = true;
+    for (const raw of list) {
+      const parts = raw
+        .split(',')
+        .map((p) => p.trim())
+        .filter(Boolean);
+      if (parts.length === 0) {
+        return {
+          ok: false,
+          message: `Flag "${name}" must not be empty.`,
+        };
       }
+      out.push(...parts);
     }
   }
-  return out.length > 0 ? out : undefined;
+  return { ok: true, ...(provided ? { items: out } : {}) };
 }
 
 function emitInvalidCliEnvelope(
@@ -185,6 +204,11 @@ async function runToolSubcommand(
   io: { stdout: (line: string) => void },
   serviceFactory: () => LoreService,
 ): Promise<number> {
+  if (rest.includes('--help') || rest.includes('-h')) {
+    io.stdout(formatHelp());
+    return 0;
+  }
+
   if (command === 'search') {
     const parsed = parseCliFlags(
       rest,
@@ -201,17 +225,17 @@ async function runToolSubcommand(
       return emitInvalidCliEnvelope(io, 'search_lore', limitRes.message);
     }
     const langRaw = values.get('--lang')?.at(-1)?.trim();
-    const types = splitCommaList([
-      ...(values.get('--types') ?? []),
-      ...(values.get('--entry-types') ?? []),
-    ]);
+    const typesRes = parseCommaListFlag(values, ['--types', '--entry-types']);
+    if (!typesRes.ok) {
+      return emitInvalidCliEnvelope(io, 'search_lore', typesRes.message);
+    }
 
     const input: SearchLoreInput = {
       query,
       ...(langRaw !== undefined ? { lang: langRaw as SearchLoreInput['lang'] } : {}),
       ...(limitRes.value !== undefined ? { limit: limitRes.value } : {}),
       ...(flags.has('--no-preview') ? { include_top_outline: false } : {}),
-      ...(types ? { entry_types: types as EntryType[] } : {}),
+      ...(typesRes.items ? { entry_types: typesRes.items as EntryType[] } : {}),
     };
     const result = await serviceFactory().searchLore(input);
     io.stdout(JSON.stringify(result));
@@ -261,7 +285,9 @@ async function runToolSubcommand(
       rest,
       new Set([
         '--source',
+        '--section',
         '--sections',
+        '--section-id',
         '--section-ids',
         '--headings',
         '--section-headings',
@@ -302,26 +328,47 @@ async function runToolSubcommand(
 
     const title = positionals.join(' ').trim();
     const sourceRaw = values.get('--source')?.at(-1)?.trim();
-    const sectionIds = splitCommaList([
-      ...(values.get('--sections') ?? []),
-      ...(values.get('--section-ids') ?? []),
+    const sectionIdsRes = parseCommaListFlag(values, [
+      '--section',
+      '--sections',
+      '--section-id',
+      '--section-ids',
     ]);
-    const headingsFromComma =
-      splitCommaList([
-        ...(values.get('--headings') ?? []),
-        ...(values.get('--section-headings') ?? []),
-      ]) ?? [];
-    const exactHeadings = (values.get('--heading') ?? [])
-      .map((h) => h.trim())
-      .filter(Boolean);
-    const mergedHeadings = [...headingsFromComma, ...exactHeadings];
+    if (!sectionIdsRes.ok) {
+      return emitInvalidCliEnvelope(
+        io,
+        'read_entry_sections',
+        sectionIdsRes.message,
+      );
+    }
+    const headingsCommaRes = parseCommaListFlag(values, [
+      '--headings',
+      '--section-headings',
+    ]);
+    if (!headingsCommaRes.ok) {
+      return emitInvalidCliEnvelope(
+        io,
+        'read_entry_sections',
+        headingsCommaRes.message,
+      );
+    }
+    const exactHeadingValues = values.get('--heading') ?? [];
+    if (exactHeadingValues.some((h) => h.trim().length === 0)) {
+      return emitInvalidCliEnvelope(
+        io,
+        'read_entry_sections',
+        'Flag "--heading" must not be empty.',
+      );
+    }
+    const exactHeadings = exactHeadingValues.map((h) => h.trim());
+    const mergedHeadings = [...(headingsCommaRes.items ?? []), ...exactHeadings];
     const keyword = values.get('--keyword')?.at(-1);
     const cursor = values.get('--cursor')?.at(-1);
 
     const input: ReadEntrySectionsInput = {
       title,
       source: (sourceRaw ?? '') as SourceSite,
-      ...(sectionIds ? { section_ids: sectionIds } : {}),
+      ...(sectionIdsRes.items ? { section_ids: sectionIdsRes.items } : {}),
       ...(mergedHeadings.length > 0 ? { section_headings: mergedHeadings } : {}),
       ...(keyword !== undefined ? { keyword } : {}),
       ...(cursor !== undefined ? { cursor } : {}),
@@ -360,10 +407,10 @@ async function runToolSubcommand(
   const entity = positionals.join(' ').trim();
   const coEntity = values.get('--co-entity')?.at(-1);
   const langRaw = values.get('--lang')?.at(-1)?.trim();
-  const types = splitCommaList([
-    ...(values.get('--types') ?? []),
-    ...(values.get('--entry-types') ?? []),
-  ]);
+  const typesRes = parseCommaListFlag(values, ['--types', '--entry-types']);
+  if (!typesRes.ok) {
+    return emitInvalidCliEnvelope(io, 'find_lore_relations', typesRes.message);
+  }
 
   const input: FindLoreRelationsInput = {
     entity,
@@ -372,7 +419,7 @@ async function runToolSubcommand(
       ? { lang: langRaw as FindLoreRelationsInput['lang'] }
       : {}),
     ...(limitRes.value !== undefined ? { limit: limitRes.value } : {}),
-    ...(types ? { entry_types: types as EntryType[] } : {}),
+    ...(typesRes.items ? { entry_types: typesRes.items as EntryType[] } : {}),
   };
   const result = await serviceFactory().findLoreRelations(input);
   io.stdout(JSON.stringify(result));

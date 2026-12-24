@@ -1237,7 +1237,7 @@ export class LoreRelationEngine {
                     knownStandalonePage = false;
                   } else {
                     knownStandalonePage = 'unknown';
-                    // Never silently swallow CDN 567/timeout errors (prevents caching degraded results for 8h)
+                    // Never silently swallow CDN rate-limit/timeout errors (prevents caching degraded results for 8h)
                     if (
                       err instanceof ProviderError &&
                       (err.code === 'SOURCE_TIMEOUT' ||
