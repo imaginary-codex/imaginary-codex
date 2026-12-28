@@ -387,12 +387,15 @@ describe('schemas/v1 JSON Schema validation & contract alignment', () => {
       expect(readme, `schemas/v1/README.md missing ${file}`).toContain(file);
     }
 
-    // Verify package.json version stays synced with DEFAULT_PACKAGE_VERSION and ships skills/
+    // Verify package.json version stays synced with DEFAULT_PACKAGE_VERSION, ships skills/, and never ships eval/
     const pkg = JSON.parse(
       fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'),
     ) as { version: string; files: string[] };
     expect(DEFAULT_PACKAGE_VERSION).toBe(pkg.version);
     expect(pkg.files).toContain('skills');
+    expect(pkg.files.some((entry) => entry === 'eval' || entry.startsWith('eval/'))).toBe(
+      false,
+    );
   });
 
   it('enforces real compiled Ajv vs Zod parity across all 4 *.input.schema.json files (max_tokens [500,6000], entry_types uniqueItems, strict fields)', () => {
@@ -616,6 +619,175 @@ describe('schemas/v1 JSON Schema validation & contract alignment', () => {
           block,
           `${relPath} JSDoc leaked internal vocabulary: ${block.slice(0, 120)}`,
         ).not.toMatch(jsdocForbiddenPattern);
+      }
+    }
+  });
+
+  it('enforces product purity, literal URL domain allowlist, secret hygiene, and public benchmark excerpt guards across eval/', () => {
+    const evalDir = path.resolve(REPO_ROOT, 'eval');
+    if (!fs.existsSync(evalDir)) {
+      return;
+    }
+
+    const collectEvalFiles = (dir: string): string[] => {
+      const out: string[] = [];
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          out.push(...collectEvalFiles(full));
+        } else if (
+          entry.isFile() &&
+          /\.(?:ts|mjs|json|md)$/i.test(entry.name)
+        ) {
+          out.push(full);
+        }
+      }
+      return out;
+    };
+
+    const allowedExactHosts = new Set([
+      'github.com',
+      'wiki.biligame.com',
+      'generativelanguage.googleapis.com',
+      'api.deepseek.com',
+      'api.openai.com',
+      'api.anthropic.com',
+      'dashscope.aliyuncs.com',
+      'api.xiaomimimo.com',
+      'localhost',
+      '127.0.0.1',
+      '[::1]',
+      'example.com',
+      'example.org',
+      'example.net',
+    ]);
+
+    const isAllowedEvalUrlHost = (hostname: string): boolean => {
+      const host = hostname.toLowerCase();
+      if (allowedExactHosts.has(host)) return true;
+      if (host.endsWith('.fandom.com')) return true;
+      if (
+        host.endsWith('.test') ||
+        host.endsWith('.example') ||
+        host.endsWith('.invalid')
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const evalForbiddenPattern =
+      /(?:\bedgeone\b|\b567\b|\bwaf\b|\breferer\b|内鬼|风控)/i;
+    const secretPattern =
+      /\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/;
+    const urlPattern = /https?:\/\/[^\s"'`<>(){}]+/g;
+
+    const evalFiles = collectEvalFiles(evalDir);
+    const evalTestFiles = fs
+      .readdirSync(path.resolve(REPO_ROOT, 'tests'))
+      .filter((name) => /^eval-.*\.test\.ts$/.test(name))
+      .map((name) => path.resolve(REPO_ROOT, 'tests', name));
+    const allScannedFiles = [...evalFiles, ...evalTestFiles];
+    expect(evalFiles.length).toBeGreaterThan(0);
+
+    for (const file of allScannedFiles) {
+      const relPath = path.relative(REPO_ROOT, file);
+      const content = fs.readFileSync(file, 'utf8');
+
+      expect(
+        content,
+        `${relPath} leaked internal risk vocabulary`,
+      ).not.toMatch(evalForbiddenPattern);
+
+      expect(
+        content,
+        `${relPath} appears to contain a plaintext secret`,
+      ).not.toMatch(secretPattern);
+
+      const matches = content.match(urlPattern) ?? [];
+      for (const rawUrl of matches) {
+        let cleaned = rawUrl.replace(/[.,;:!?。，；：！？*_~、]+$/, '');
+        if (!cleaned.includes('[::1]') && cleaned.endsWith(']')) {
+          cleaned = cleaned.replace(/\]+$/, '');
+        }
+        // Skip regex pattern literals (e.g. https?:\/\/...)
+        if (cleaned.includes('\\')) {
+          continue;
+        }
+        const parsed = new URL(cleaned);
+        expect(
+          parsed.username || parsed.password,
+          `${relPath} contains credentials in URL: ${cleaned}`,
+        ).toBeFalsy();
+        expect(
+          isAllowedEvalUrlHost(parsed.hostname),
+          `${relPath} contains non-allowlisted literal URL host: ${cleaned}`,
+        ).toBe(true);
+      }
+    }
+
+    // Public benchmark JSON guard: no >= 20 total CJK chars inside any quoted span; prompt/key_points/redlines <= 200 chars
+    const benchmarksDir = path.join(evalDir, 'benchmarks');
+    if (fs.existsSync(benchmarksDir)) {
+      const quoteSpanExtractors = [
+        /「([^「」]+)」/g,
+        /『([^『』]+)』/g,
+        /“([^“”]+)”/g,
+        /"([^"]+)"/g,
+      ];
+
+      const scanStrings = (node: unknown, fileLabel: string): void => {
+        if (typeof node === 'string') {
+          for (const regex of quoteSpanExtractors) {
+            for (const m of node.matchAll(regex)) {
+              const inner = m[1] ?? '';
+              const cjkCount = (inner.match(/[\u4e00-\u9fff]/g) ?? []).length;
+              expect(
+                cjkCount,
+                `${fileLabel} contains >=20 CJK chars inside quoted excerpt: ${m[0]}`,
+              ).toBeLessThan(20);
+            }
+          }
+        } else if (Array.isArray(node)) {
+          for (const item of node) scanStrings(item, fileLabel);
+        } else if (node && typeof node === 'object') {
+          for (const val of Object.values(node)) scanStrings(val, fileLabel);
+        }
+      };
+
+      for (const entry of fs.readdirSync(benchmarksDir)) {
+        if (!entry.endsWith('.json')) continue;
+        const full = path.join(benchmarksDir, entry);
+        const relPath = path.relative(REPO_ROOT, full);
+        const parsed = JSON.parse(fs.readFileSync(full, 'utf8')) as Array<{
+          case_id?: string;
+          turns?: Array<{
+            prompt?: string;
+            key_points?: string[];
+            redlines?: string[];
+          }>;
+        }>;
+        scanStrings(parsed, relPath);
+        for (const item of parsed) {
+          for (const turn of item.turns ?? []) {
+            expect(
+              (turn.prompt ?? '').length,
+              `${relPath} ${item.case_id} prompt exceeds 200 chars`,
+            ).toBeLessThanOrEqual(200);
+            for (const kp of turn.key_points ?? []) {
+              expect(
+                kp.length,
+                `${relPath} ${item.case_id} key_point exceeds 200 chars`,
+              ).toBeLessThanOrEqual(200);
+            }
+            for (const rl of turn.redlines ?? []) {
+              expect(
+                rl.length,
+                `${relPath} ${item.case_id} redline exceeds 200 chars`,
+              ).toBeLessThanOrEqual(200);
+            }
+          }
+        }
       }
     }
   });

@@ -32,10 +32,12 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck:eval": "tsc --noEmit -p tsconfig.eval.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && npm run typecheck:eval",
     "test": "vitest run",
     "test:watch": "vitest",
-    "check": "npm run typecheck && npm test"
+    "check": "npm run typecheck && npm test",
+    "eval": "tsx eval/cli.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.25.0",
@@ -48,6 +50,7 @@
     "@types/node": "^22.10.0",
     "ajv": "^8.17.1",
     "ajv-formats": "^3.0.1",
+    "tsx": "^4.23.16",
     "typescript": "^5.7.2",
     "vitest": "^3.0.5"
   }

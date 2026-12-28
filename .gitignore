@@ -23,3 +23,5 @@ coverage/
 # Local harness test artifacts
 .dsh-local/
 .dsh-acl-recovery/
+eval-runs/
+sandboxes/
