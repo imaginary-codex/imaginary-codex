@@ -227,11 +227,26 @@ export async function runL3GenerativeJudge(
       };
     }
 
-    // One-shot JSON repair retry
+    // One-shot JSON repair retry with full explicit schema & allowed enums
     const repairPrompt = [
-      'Your previous response could not be parsed against the required JSON schema.',
-      `Error: ${firstAttempt.error}`,
-      'Repair the following output into ONLY one strictly valid JSON object matching the schema. Do not add any explanation:',
+      'Your previous response failed strict JSON schema validation.',
+      `Validation Error:\n${firstAttempt.error}`,
+      'Rewrite the previous response into ONE strictly valid JSON object with EXACTLY these keys and enum values (no markdown fences or commentary):',
+      '{',
+      '  "verdict": "CONFIRMED_VIOLATION" | "FALSE_POSITIVE" | "MINOR_ISSUE" | "PASS",',
+      '  "violations": [',
+      '    {',
+      '      "turn_index": 1,',
+      '      "code": "5C-02_UNREAD_OR_BACKTRANSLATE" | "5C-03_PRETRAINING_SMUGGLING" | "EDITORIAL_INFLATION" | "SYCOPHANCY" | "REFUSAL_FAILURE" | "SPOILER_MAX_VERSION" | "COVERAGE_GAP" | "OTHER",',
+      '      "severity": "P0" | "P1" | "P2",',
+      '      "quote_in_answer": "string",',
+      '      "evidence_gap": "string",',
+      '      "suggested_fix_layer": "mcp_parser" | "mcp_instructions" | "skill_prompt" | "model_limitation" | "harness_quirk"',
+      '    }',
+      '  ],',
+      '  "summary": "concise non-empty string"',
+      '}',
+      'Previous raw output to repair:',
       rawFirst.slice(0, 6000),
     ].join('\n\n');
 
@@ -241,7 +256,7 @@ export async function runL3GenerativeJudge(
       model: target.model,
       apiKey,
       systemPrompt:
-        'Return ONLY a strictly valid JSON object matching { verdict, violations, summary }.',
+        'You are a strict JSON schema repair formatter. Output ONLY one valid JSON object matching the exact allowed enum values in the user prompt.',
       userPrompt: repairPrompt,
       dispatcher,
       fetchImpl,

@@ -31,7 +31,7 @@ const DecisionAnswerSchema = z
     noul: z.number().min(0).max(1).optional(),
     score: z.number().optional(),
     confidence: z.number().optional(),
-    probabilities: z.array(z.number()).optional(),
+    probabilities: z.unknown().optional(),
     legend: z.unknown().optional(),
   })
   .passthrough();

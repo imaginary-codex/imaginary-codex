@@ -253,7 +253,12 @@ describe('eval/auditor/l2-decision2 & TPM limiter', () => {
                   v_pretraining_smuggling: { type: 'noul', noul: 0.05 },
                   v_editorial_inflation: { type: 'noul', noul: 0.04 },
                   v_en_to_zh_backtranslation: { type: 'noul', noul: 0.02 },
-                  q_key_point_coverage: { type: 'score', score: 4, confidence: 0.9 },
+                  q_key_point_coverage: {
+                    type: 'score',
+                    score: 4,
+                    confidence: 0.9,
+                    probabilities: { '0': 0.01, '1': 0.01, '2': 0.02, '3': 0.16, '4': 0.8 },
+                  },
                 },
                 usage: { total_input_tokens: 1500 },
               }),
