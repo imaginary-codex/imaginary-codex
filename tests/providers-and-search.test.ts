@@ -1562,6 +1562,13 @@ describe('Phase 2B: LoreSearchEngine 5-tier priority pipeline & cross-language a
     expect(zhDuringCooldown.error?.code).toBe('RATE_LIMITED_COOLDOWN');
     expect(zhDuringCooldown.error?.source).toBe('bwiki');
     expect(zhDuringCooldown.error?.message).toContain('lang="both"');
+    const apiCooldownWarn = zhDuringCooldown.warnings.find(
+      (w) => w.code === 'BWIKI_API_COOLDOWN_ACTIVE',
+    );
+    expect(apiCooldownWarn?.message).toContain('CDN page reads are in cooldown');
+    expect(apiCooldownWarn?.message).not.toContain(
+      'Direct CDN page reads and local cache remain available',
+    );
     expect(validateSearchOutput(zhDuringCooldown)).toBe(true);
 
     // 2. Fandom search uses sectionsnippet fallback when snippet is empty

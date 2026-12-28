@@ -11,8 +11,8 @@ Use this skill whenever researching, cross-referencing, or fact-checking Genshin
 
 1. **Unread = Uncited, Zero Pretraining Smuggling & Zero English-to-Chinese Back-Translation (未读禁引 / 禁偷渡先验 / 禁英文回译)**
    - Never quote or attribute any passage to a Chinese entry or section you did **not actually open with `read_entry_sections`** in the current session.
-   - **Zero pretraining smuggling**: Never write character names, lore connections, or later-version confirmations that did **not** appear in any tool result this session into the confirmed answer (even if you remember them from pretraining).
-   - **No back-translation quotes**: If the Chinese source is unavailable/in cooldown and you only read an English entry, **never wrap English-to-Chinese paraphrases inside Chinese quotation marks (`「」`/`『』`/`“”`) or book marks (`《》`) as if they were verified Chinese in-game text**. Quote the English wording or paraphrase cleanly without quotation marks (e.g. `据英文维基大意：……`, noting `中文原典本次未读到`), and never treat search/relation snippets as opened full text.
+   - **Zero pretraining smuggling**: Never write character names, lore connections, or later-version confirmations that did **not** appear in any tool result this session into the answer—this applies equally to “unverified / community speculation” lists and disclaimers (do not name unretrieved characters or terms just to say they were not checked).
+   - **No back-translation quotes**: If the Chinese source is unavailable/in cooldown and you only read an English entry, **never wrap English-to-Chinese paraphrases inside Chinese quotation marks (`「」`/`『』`/`“”`) or book marks (`《》`) as if they were verified Chinese in-game text**. Keep unread English item/weapon/character names in English instead of guessing Chinese official names from memory, quote the English wording or paraphrase cleanly without quotation marks (e.g. `据英文维基大意：……`, noting `中文原典本次未读到`), and never treat search/relation snippets as opened full text.
 2. **Honest Evidence Tiering (严禁拔高维基编者整理)**
    - Only text actually read from a primary-text section (book, quest dialogue, artifact, weapon, readable item) in this session may be labeled **“游戏内实装原文已确认”**.
    - Claims read only from community summary sections, `lead_summary`, or **unopened footnote pointers (`citations[]`)** MUST be labeled **“维基编者整理（本次未回读一手对话/文本）”**—never treat a citation pointer as confirmed primary text until the cited target is actually opened via `read_entry_sections`.
@@ -93,7 +93,7 @@ Adapt headings to the user's language while keeping layers and evidence tiers di
 ### 核心结论 / Core Answer
 - **游戏内实装原文已确认**：……（仅限本次实际读到的一手原典/对话/道具文本；严禁写入本轮工具返回中未出现过的任何角色/剧情先验知识；若仅读英文维基，保留英文原句并写明大意——✅ 据英文维基大意：…… / ❌ 勿用中文引号「…」包裹英文意译，并注明“中文原典本次未读到”）
 - **维基编者整理（未回读一手文本）**：……（若未逐条追读被引任务或角色故事，如实归入此层，不得写为“已彻底坐实”）
-- **社区考据推测 / 尚未证实**：……
+- **社区考据推测 / 尚未证实**：……（仅归类本轮工具返回中出现过的说法；勿借推测栏或否定句写入本轮未检索到的角色名、译名或专名）
 （正文中不出现内部字段名、枚举值、原始章节编号、调用次数上限或状态码等工程措辞）
 
 ### 依据与出处 / Sources & Verification Notes

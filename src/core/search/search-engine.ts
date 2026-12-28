@@ -1307,12 +1307,16 @@ export class LoreSearchEngine {
 
       const apiSnap = this.circuitBreaker.getSnapshot('bwiki_api');
       if (apiSnap.state === 'OPEN') {
+        const pageSnap = this.circuitBreaker.getSnapshot('bwiki_page');
         bwikiApiFailed = true;
         degraded = true;
         addWarning({
           code: 'BWIKI_API_COOLDOWN_ACTIVE',
           source: 'bwiki',
-          message: `BWIKI API search is in cooldown (${apiSnap.retryAfterSeconds}s remaining). Direct CDN page reads and local cache remain available.`,
+          message:
+            pageSnap.state === 'OPEN'
+              ? `BWIKI API search and CDN page reads are in cooldown (${apiSnap.retryAfterSeconds}s remaining). Only local cache or Fandom remains available.`
+              : `BWIKI API search is in cooldown (${apiSnap.retryAfterSeconds}s remaining). Direct CDN page reads and local cache remain available.`,
           retry_after_seconds: apiSnap.retryAfterSeconds,
         });
 

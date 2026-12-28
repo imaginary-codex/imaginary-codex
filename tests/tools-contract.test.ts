@@ -1513,10 +1513,23 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
     expect(cliMissingSelJson.error?.code).toBe('INVALID_INPUT');
     expect(cliMissingSelJson.error?.message).toContain('section_ids');
 
-    // 7. Guardrail assertions on updated SERVER_INSTRUCTIONS and SKILL.md
+    // 7. Guardrail assertions on updated SERVER_INSTRUCTIONS, Layer 2 TOOL_DESCRIPTIONS, and SKILL.md
     expect(SERVER_INSTRUCTIONS).toContain('<=2 per batch');
     expect(SERVER_INSTRUCTIONS).toContain('NEVER exceed 7 total calls');
     expect(SERVER_INSTRUCTIONS).toContain('back-translate');
+    for (const desc of Object.values(TOOL_DESCRIPTIONS)) {
+      expect(desc).toContain('hard cap 7');
+      expect(desc).toContain('<=2 parallel calls');
+    }
+    for (const key of [
+      'search_lore',
+      'read_entry_sections',
+      'find_lore_relations',
+    ] as const) {
+      expect(TOOL_DESCRIPTIONS[key]).toContain(
+        'avoid exposing HTTP status codes',
+      );
+    }
     const skillRaw = fs.readFileSync(
       path.resolve(__dirname, '../skills/lore-research/SKILL.md'),
       'utf8',
@@ -1524,6 +1537,7 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
     expect(skillRaw).toContain('imaginary-codex search');
     expect(skillRaw).toContain('NEVER exceed 7 total calls');
     expect(skillRaw).toContain('Zero English-to-Chinese Back-Translation');
+    expect(skillRaw).toContain('guessing Chinese official names from memory');
   });
 
   it('v0.2 RC2: returns isError=false for upstream cooldown/NOT_FOUND (preventing host server-wide circuit trips) while keeping isError=true for INVALID_INPUT, expands carrier short entries over 600 total tokens, hints empty-shell leads, and removes dead Fandom alias', async () => {
