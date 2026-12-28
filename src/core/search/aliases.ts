@@ -11,6 +11,7 @@ import {
 export interface AliasEntry {
   canonical_zh?: string | null;
   canonical_en?: string | null;
+  section_hint?: string | null;
   variants?: string[];
 }
 
@@ -20,27 +21,39 @@ interface AliasFileSchema {
   aliases?: AliasEntry[];
 }
 
-const OUTER_QUOTES_REGEX = /^[《「『【"']+|["'】』」》]+$/g;
+const PAIRED_BOOK_QUOTES_REGEX =
+  /《([^《》]+)》|「([^「」]+)」|『([^『』]+)』|【([^【】]+)】|"([^"]+)"/g;
+const EDGE_QUOTES_REGEX = /^[《「『【"']+|["'】』」》]+$/g;
+
+/**
+ * Strips paired Chinese/ASCII book quotes (`《日月前事》隐喻` -> `日月前事 隐喻`,
+ * `《日月前事》` -> `日月前事`) without leaving dangling closing brackets mid-string.
+ */
+function stripBookQuotesCleanly(raw: string): string {
+  const replaced = raw.replace(
+    PAIRED_BOOK_QUOTES_REGEX,
+    (_m, g1, g2, g3, g4, g5) => {
+      const inner = String(g1 ?? g2 ?? g3 ?? g4 ?? g5 ?? '').trim();
+      return inner ? ` ${inner} ` : ' ';
+    },
+  );
+  return normalizeInlineText(replaced).replace(EDGE_QUOTES_REGEX, '').trim();
+}
 
 /**
  * Normalizes a raw user query for alias lookup and exact title comparison:
- * strips invisible chars, outer book quotes (`《...》`, `「...」`), collapses spaces,
+ * strips invisible chars, paired book quotes (`《...》`, `「...」`), collapses spaces,
  * and unifies middle dots (`・` -> `·`).
  */
 export function normalizeLookupKey(raw: string): string {
-  return normalizeMiddleDot(raw)
-    .replace(OUTER_QUOTES_REGEX, '')
-    .trim()
-    .toLowerCase();
+  return stripBookQuotesCleanly(normalizeMiddleDot(raw)).toLowerCase();
 }
 
 /**
  * Normalizes a query for display / search execution while keeping original casing.
  */
 export function normalizeSearchQuery(raw: string): string {
-  return normalizeMiddleDot(normalizeInlineText(raw))
-    .replace(OUTER_QUOTES_REGEX, '')
-    .trim();
+  return stripBookQuotesCleanly(normalizeMiddleDot(normalizeInlineText(raw)));
 }
 
 /**
@@ -78,6 +91,9 @@ export class AliasRegistry {
           canonical_en: entry.canonical_en
             ? normalizeInlineText(entry.canonical_en)
             : null,
+          section_hint: entry.section_hint
+            ? normalizeMiddleDot(entry.section_hint)
+            : null,
           variants: entry.variants,
         });
       }
@@ -97,6 +113,7 @@ export class AliasRegistry {
       matched_from: normalizeSearchQuery(query),
       canonical_zh: entry.canonical_zh ?? null,
       canonical_en: entry.canonical_en ?? null,
+      ...(entry.section_hint ? { section_hint: entry.section_hint } : {}),
     };
   }
 

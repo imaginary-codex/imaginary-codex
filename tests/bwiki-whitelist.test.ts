@@ -86,6 +86,16 @@ describe('BWIKI main-namespace path whitelist validator', () => {
       '/ys/foo%3Fdiff%3D1',
       '/ys/foo%3FbiliLogin%3D1',
       '/ys/%E0%A4%A', // malformed percent-encoding
+      // Audit H-1: pre-normalization multi-underscore/whitespace & built-in namespace aliases
+      '/ys/User__talk:Example',
+      '/ys/Template__talk:Navbox',
+      '/ys/Category  talk:Books',
+      '/ys/_:Special:Search',
+      '/ys/Image:Test.png',
+      '/ys/图像:Test.png',
+      '/ys/Media:Test.ogg',
+      '/ys/媒体:Test.ogg',
+      '/ys/Widget talk:Foo',
     ];
 
     for (const attempt of bypassAttempts) {

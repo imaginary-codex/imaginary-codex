@@ -18,6 +18,12 @@ const DISALLOWED_NAMESPACES = new Set<string>([
   '文件讨论',
   'file_talk',
   'file talk',
+  '图像',
+  'image',
+  'image_talk',
+  'image talk',
+  '媒体',
+  'media',
   '用户',
   'user',
   '用户讨论',
@@ -45,6 +51,7 @@ const DISALLOWED_NAMESPACES = new Set<string>([
   'help talk',
   'widget',
   'widget_talk',
+  'widget talk',
   '项目',
   'project',
   'project_talk',
@@ -233,7 +240,13 @@ export function validateBwikiPageUrl(rawUrlOrTitle: string): ValidatedBwikiTarge
   const decodedTitle = safeDecodeBounded(rawTitlePart, 2).trim();
   assertCleanSegment(decodedTitle, rawUrlOrTitle);
 
-  const normalizedTitle = decodedTitle.replace(/_/g, ' ').replace(/\s+/g, ' ');
+  const normalizedTitle = decodedTitle
+    .replace(/_/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  // Re-validate after underscore/whitespace normalization so variants like `User__talk:X`
+  // or `_:Special:Search` cannot bypass namespace or leading-colon checks.
+  assertCleanSegment(normalizedTitle, rawUrlOrTitle);
   const decodedAnchor =
     rawAnchor !== null && rawAnchor.length > 0
       ? safeDecodeBounded(rawAnchor, 2)

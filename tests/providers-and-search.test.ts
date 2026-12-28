@@ -6,12 +6,19 @@ import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import {
   AliasRegistry,
+  analyzeQueryForCoreEntity,
+  buildChinesePrefixTrim,
   BwikiProvider,
   CompliantHttpClient,
+  DEFAULT_FANDOM_TIMEOUT_MS,
   FandomProvider,
+  generateChineseMorphVariants,
   HttpTimeoutError,
+  inferCandidateEntryType,
   isFandomNoiseTitle,
+  loadRuntimeConfig,
   LoreSearchEngine,
+  normalizeLookupKey,
   ProviderError,
   SessionCircuitBreaker,
   VirtualClock,
@@ -710,5 +717,1161 @@ describe('Phase 2B: LoreSearchEngine 5-tier priority pipeline & cross-language a
     // Only 1 BWIKI API call (no wasted direct CDN HTML 404 probe and no wasted prefix_trim call)
     expect(requestedUrls).toHaveLength(1);
     expect(requestedUrls[0]).toContain('/ys/api.php');
+  });
+
+  it('v0.2 Phase 1A (IMP-05): deduplicates concurrent requests, isolates Fandom from BWIKI 567 with 0ms queued fail-fast, honors cooldown CDN fallback, and sets Fandom timeout to 6500ms', async () => {
+    // 1. Default Fandom timeout relaxed to 6,500 ms
+    expect(DEFAULT_FANDOM_TIMEOUT_MS).toBe(6_500);
+    expect(loadRuntimeConfig({}).fandomTimeoutMs).toBe(6_500);
+
+    // 2. Concurrent provider-level in-flight deduplication
+    const clockDedup = new VirtualClock(400_000);
+    const circuitDedup = new SessionCircuitBreaker({ clock: clockDedup });
+    let fandomSearchHits = 0;
+    let bwikiPageHits = 0;
+
+    const dedupHttp = new CompliantHttpClient({
+      transport: new MockTransport(async (req) => {
+        if (req.url.includes('genshin-impact.fandom.com')) {
+          fandomSearchHits += 1;
+          return jsonResponse({
+            query: { search: [{ title: 'Brass Chronicle', snippet: 'ok' }] },
+          });
+        }
+        bwikiPageHits += 1;
+        return htmlResponse(
+          '<html><body><div class="mw-parser-output"><p>青铜典籍正文</p></div></body></html>',
+        );
+      }),
+    });
+
+    const fandomDedup = new FandomProvider({
+      httpClient: dedupHttp,
+      circuitBreaker: circuitDedup,
+      clock: clockDedup,
+    });
+    const bwikiDedup = new BwikiProvider({
+      httpClient: dedupHttp,
+      circuitBreaker: circuitDedup,
+      clock: clockDedup,
+    });
+
+    await Promise.all([
+      fandomDedup.search('Brass Chronicle', 5),
+      fandomDedup.search('Brass Chronicle', 5),
+      fandomDedup.search('brass chronicle', 5),
+      bwikiDedup.fetchPage('青铜典籍'),
+      bwikiDedup.fetchPage('青铜典籍'),
+    ]);
+    expect(fandomSearchHits).toBe(1);
+    expect(bwikiPageHits).toBe(1);
+
+    // 3. BWIKI 567 under mixed concurrent load: queued BWIKI calls fail fast in 0ms (no 6s sleep),
+    // while concurrent Fandom calls remain 100% isolated and succeed
+    const clockIso = new VirtualClock(500_000);
+    const circuitIso = new SessionCircuitBreaker({ clock: clockIso });
+    let bwikiApiAttempts = 0;
+    let fandomIsoHits = 0;
+
+    const isoHttp = new CompliantHttpClient({
+      transport: new MockTransport((req) => {
+        if (req.url.includes('/ys/api.php')) {
+          bwikiApiAttempts += 1;
+          return htmlResponse('EdgeOne 567', 567);
+        }
+        fandomIsoHits += 1;
+        return jsonResponse({
+          query: { search: [{ title: 'Isolated Entry', snippet: 'healthy' }] },
+        });
+      }),
+    });
+
+    const bwikiIso = new BwikiProvider({
+      httpClient: isoHttp,
+      circuitBreaker: circuitIso,
+      clock: clockIso,
+    });
+    const fandomIso = new FandomProvider({
+      httpClient: isoHttp,
+      circuitBreaker: circuitIso,
+      clock: clockIso,
+    });
+
+    const beforeIso = clockIso.now();
+    const [b1, b2, b3, f1, f2] = await Promise.allSettled([
+      bwikiIso.search('并发一', 5),
+      bwikiIso.search('并发二', 5),
+      bwikiIso.search('并发三', 5),
+      fandomIso.search('Isolated Alpha', 5),
+      fandomIso.search('Isolated Beta', 5),
+    ]);
+
+    expect(bwikiApiAttempts).toBe(1);
+    expect(b1.status).toBe('rejected');
+    expect(b2.status).toBe('rejected');
+    expect(b3.status).toBe('rejected');
+    expect(f1.status).toBe('fulfilled');
+    expect(f2.status).toBe('fulfilled');
+    expect(fandomIsoHits).toBe(2);
+    // Elapsed clock must reflect only Fandom's single 500ms spacing (NOT 6s/12s BWIKI token-bucket sleep!)
+    expect(clockIso.now() - beforeIso).toBeLessThan(1_000);
+    expect(circuitIso.getSnapshot('bwiki_api').state).toBe('OPEN');
+    expect(circuitIso.getSnapshot('fandom').state).toBe('CLOSED');
+
+    // 4. BWIKI API cooldown direct CDN fallback (R5): multi-word zh query recovers via CDN token probe,
+    // and unmatched single-source zh query returns RATE_LIMITED_COOLDOWN (not ALL_SOURCES_UNAVAILABLE)
+    const clockCd = new VirtualClock(600_000);
+    const circuitCd = new SessionCircuitBreaker({ clock: clockCd });
+    circuitCd.recordFailure('bwiki_api', 'http_567');
+
+    const bwikiHtml = readFixture('fx-mix-01-bwiki-mixed-pre.html');
+    const cdHttp = new CompliantHttpClient({
+      transport: new MockTransport((req) => {
+        if (req.url.includes('/ys/api.php')) {
+          throw new Error('Should never hit /ys/api.php while bwiki_api is OPEN');
+        }
+        if (req.url.endsWith(`/ys/${encodeURIComponent('银松观察者')}`)) {
+          return htmlResponse(bwikiHtml, 200);
+        }
+        return htmlResponse('Not found', 404);
+      }),
+    });
+
+    const engineCd = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: cdHttp, circuitBreaker: circuitCd, clock: clockCd }),
+      fandomProvider: new FandomProvider({ httpClient: cdHttp, circuitBreaker: circuitCd, clock: clockCd }),
+      circuitBreaker: circuitCd,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'zh',
+      clock: clockCd,
+    });
+
+    const recovered = await engineCd.search({
+      query: '银松观察者 考据',
+      lang: 'zh',
+    });
+    expect(recovered.error).toBeNull();
+    expect(recovered.degraded).toBe(true);
+    expect(recovered.data?.results.length).toBeGreaterThan(0);
+    expect(recovered.data?.results[0]?.title).toBe('银松观察者');
+    expect(
+      recovered.warnings.some((w) => w.code === 'BWIKI_API_COOLDOWN_ACTIVE'),
+    ).toBe(true);
+    expect(validateSearchOutput(recovered)).toBe(true);
+
+    const missed = await engineCd.search({
+      query: '完全未知词条 检索测试',
+      lang: 'zh',
+    });
+    expect(missed.error?.code).toBe('RATE_LIMITED_COOLDOWN');
+    expect(missed.error?.source).toBe('bwiki');
+    expect(missed.degraded).toBe(true);
+    expect(validateSearchOutput(missed)).toBe(true);
+  });
+
+  it('v0.2 Phase 2B (zero-alias): locks Fandom #Other_Languages bilingual_anchor even after BWIKI Tier 2 hit, and uses anchored official ZH for Tier 4 when CDN 404s', async () => {
+    const fandomHtml = readFixture('fx-mix-02-fandom-editorial-blockquote.html');
+    const bwikiHtml = readFixture('fx-mix-01-bwiki-mixed-pre.html');
+
+    // Case 1: BWIKI Tier 2 already hits `银松观察者`, yet Fandom #Other_Languages still locks
+    // `bilingual_anchor` and aligns BOTH results with ZERO aliases.yaml entries!
+    const clock1 = new VirtualClock(700_000);
+    const circuit1 = new SessionCircuitBreaker({ clock: clock1 });
+    const transport1 = new MockTransport((req) => {
+      if (req.url.endsWith(`/ys/${encodeURIComponent('银松观察者')}`)) {
+        return htmlResponse(bwikiHtml, 200);
+      }
+      if (req.url.includes('genshin-impact.fandom.com/api.php')) {
+        const parsed = new URL(req.url);
+        if (parsed.searchParams.get('list') === 'search') {
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: 'Silverpine Observer',
+                  snippet: 'Synthetic archivist.',
+                  timestamp: '2026-12-10T10:00:00Z',
+                },
+              ],
+            },
+          });
+        }
+        if (parsed.searchParams.get('action') === 'parse') {
+          return jsonResponse({
+            parse: {
+              title: 'Silverpine Observer',
+              revid: 441200,
+              categories: [{ category: 'Historical_Characters' }],
+              text: fandomHtml,
+            },
+          });
+        }
+      }
+      return htmlResponse('Not found', 404);
+    });
+
+    const http1 = new CompliantHttpClient({ transport: transport1 });
+    const engine1 = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: http1, circuitBreaker: circuit1, clock: clock1 }),
+      fandomProvider: new FandomProvider({ httpClient: http1, circuitBreaker: circuit1, clock: clock1 }),
+      circuitBreaker: circuit1,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      clock: clock1,
+    });
+
+    const alignedRes = await engine1.search({
+      query: '银松观察者',
+      lang: 'both',
+    });
+    expect(alignedRes.error).toBeNull();
+    expect(alignedRes.data?.bilingual_anchor?.source).toBe('fandom_other_languages');
+    expect(alignedRes.data?.bilingual_anchor?.zh).toBe('银松·观察者');
+    expect(alignedRes.data?.bilingual_anchor?.en).toBe('Silverpine Observer');
+    expect(alignedRes.data?.results[0]?.alignment_status).toBe('aligned');
+    expect(alignedRes.data?.results[1]?.alignment_status).toBe('aligned');
+    expect(
+      alignedRes.warnings.some((w) => w.code === 'LOW_CONFIDENCE_CROSS_LANG'),
+    ).toBe(false);
+    expect(
+      transport1.requests.filter((r) => r.url.includes('/ys/api.php')),
+    ).toHaveLength(0);
+    expect(validateSearchOutput(alignedRes)).toBe(true);
+
+    // Case 2: Official ZH (`银松·观察者`) has no standalone BWIKI CDN page (404), so Tier 4
+    // searches BWIKI API using the anchored official ZH name instead of raw English!
+    const clock2 = new VirtualClock(710_000);
+    const circuit2 = new SessionCircuitBreaker({ clock: clock2 });
+    const bwikiApiQueries: string[] = [];
+    const transport2 = new MockTransport((req) => {
+      if (req.url.includes('genshin-impact.fandom.com/api.php')) {
+        const parsed = new URL(req.url);
+        if (parsed.searchParams.get('list') === 'search') {
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: 'Silverpine Observer',
+                  snippet: 'Synthetic archivist.',
+                },
+              ],
+            },
+          });
+        }
+        if (parsed.searchParams.get('action') === 'parse') {
+          return jsonResponse({
+            parse: {
+              title: 'Silverpine Observer',
+              revid: 441200,
+              categories: [{ category: 'Historical_Characters' }],
+              text: fandomHtml,
+            },
+          });
+        }
+      }
+      if (req.url.includes('/ys/api.php')) {
+        const q = new URL(req.url).searchParams.get('srsearch') ?? '';
+        bwikiApiQueries.push(q);
+        if (q === '银松·观察者') {
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: '雾钟回廊',
+                  snippet: '记录了银松·观察者相关考据。',
+                },
+              ],
+            },
+          });
+        }
+        return jsonResponse({ query: { search: [] } });
+      }
+      return htmlResponse('Not found', 404);
+    });
+
+    const http2 = new CompliantHttpClient({ transport: transport2 });
+    const engine2 = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: http2, circuitBreaker: circuit2, clock: clock2 }),
+      fandomProvider: new FandomProvider({ httpClient: http2, circuitBreaker: circuit2, clock: clock2 }),
+      circuitBreaker: circuit2,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      clock: clock2,
+    });
+
+    const bridgedTier4 = await engine2.search({
+      query: 'Silverpine Observer',
+      lang: 'both',
+      include_top_outline: false,
+    });
+    expect(bwikiApiQueries).toEqual(['银松·观察者']);
+    expect(bridgedTier4.data?.bilingual_anchor?.zh).toBe('银松·观察者');
+    expect(bridgedTier4.data?.fallback_applied).toEqual({
+      type: 'cross_lang_bridge',
+      effective_query: '银松·观察者',
+    });
+    expect(bridgedTier4.data?.results.some((r) => r.title === '雾钟回廊')).toBe(
+      true,
+    );
+    expect(validateSearchOutput(bridgedTier4)).toBe(true);
+  });
+
+  it('v0.2 Phase 2B (zero-alias, IMP-02/06 + U4/U7): blocks concept-suffix prefix_trim, extracts core entity from compound/question queries, normalizes Chinese particle forms via CDN, and recovers unlisted typos', async () => {
+    // Pure helper unit assertions (zero alias table)
+    expect(buildChinesePrefixTrim('虚构旅伴身份')).toBeNull();
+    expect(buildChinesePrefixTrim('星穹剧情')).toBeNull();
+    expect(buildChinesePrefixTrim('星穹密约因')).toBe('星穹密约');
+    expect(analyzeQueryForCoreEntity('虚构旅伴身份')).toEqual({
+      coreEntity: '虚构旅伴',
+      droppedTerms: ['身份'],
+    });
+    expect(analyzeQueryForCoreEntity('霜钟古国的历史是什么样的？')).toEqual({
+      coreEntity: '霜钟古国',
+      droppedTerms: ['的历史是什么样的'],
+    });
+    expect(generateChineseMorphVariants('旅伴的匣子')).toEqual(['旅伴之匣']);
+    expect(generateChineseMorphVariants('旅伴的箱子')).toEqual([
+      '旅伴之匣',
+      '旅伴之箱',
+    ]);
+
+    // U4 anti-overfitting check: default aliases.yaml must NOT hardcode typo `密合之约因`
+    const defaultAliases = AliasRegistry.loadDefault();
+    expect(defaultAliases.lookup('密合之约因')).toBeNull();
+    expect(defaultAliases.lookup('沙尔·芬德尼尔')?.section_hint).toBe(
+      '沙尔·芬德尼尔',
+    );
+
+    const clock = new VirtualClock(750_000);
+    const circuit = new SessionCircuitBreaker({ clock });
+    const apiQueries: string[] = [];
+    const transport = new MockTransport((req) => {
+      if (req.url.endsWith(`/ys/${encodeURIComponent('旅伴之匣')}`)) {
+        return htmlResponse(
+          `<script>RLCONF={"wgTitle":"旅伴之匣","wgCategories":["任务道具"],"wgRevisionId":301};</script>` +
+            `<div class="mw-parser-output"><p>旅伴之匣道具简介。</p><h2><span class="mw-headline" id="描述">描述</span></h2><p>虚构实装描述。</p></div>`,
+          200,
+        );
+      }
+      if (req.url.includes('/ys/api.php')) {
+        const q = new URL(req.url).searchParams.get('srsearch') ?? '';
+        apiQueries.push(q);
+        if (q === '虚构旅伴') {
+          return jsonResponse({
+            query: {
+              search: [{ title: '虚构旅伴', snippet: '虚构角色词条。' }],
+            },
+          });
+        }
+        if (q === '霜钟古国') {
+          return jsonResponse({
+            query: {
+              search: [{ title: '霜钟古国', snippet: '虚构古国遗址记录。' }],
+            },
+          });
+        }
+        if (q === '星穹密约') {
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: '北境密卷',
+                  snippet: '书中多次提及星穹密约仪式的来历。',
+                },
+              ],
+            },
+          });
+        }
+        if (q === '云塔古卷') {
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: '云塔古卷残编',
+                  snippet: '收录云塔古卷相关抄本。',
+                },
+              ],
+            },
+          });
+        }
+        return jsonResponse({ query: { search: [] } });
+      }
+      return htmlResponse('Not found', 404);
+    });
+
+    const http = new CompliantHttpClient({ transport });
+    const engine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      circuitBreaker: circuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'zh',
+      clock,
+    });
+
+    // 1. Algorithmic Chinese particle normalization (`旅伴的匣子` -> `旅伴之匣`) hits CDN with 0 BWIKI API calls
+    const morphRes = await engine.search({
+      query: '旅伴的匣子',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(apiQueries).toHaveLength(0);
+    expect(morphRes.data?.results[0]?.title).toBe('旅伴之匣');
+    expect(morphRes.data?.original_query).toBe('旅伴的匣子');
+    expect(morphRes.data?.effective_query).toBe('旅伴之匣');
+    expect(morphRes.data?.search_scope).toBe('direct_title_only');
+    expect(validateSearchOutput(morphRes)).toBe(true);
+
+    // 2. Compound concept query (`虚构旅伴身份`): NEVER calls `虚构旅伴身`; cleanly splits to `虚构旅伴` + echoes dropped_terms
+    const conceptRes = await engine.search({
+      query: '虚构旅伴身份',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(apiQueries).not.toContain('虚构旅伴身');
+    expect(conceptRes.data?.results[0]?.title).toBe('虚构旅伴');
+    expect(conceptRes.data?.original_query).toBe('虚构旅伴身份');
+    expect(conceptRes.data?.effective_query).toBe('虚构旅伴');
+    expect(conceptRes.data?.dropped_terms).toEqual(['身份']);
+    expect(conceptRes.data?.fallback_applied.type).toBe('multiword_split');
+    expect(validateSearchOutput(conceptRes)).toBe(true);
+
+    // 3. Long natural-language Chinese question (`U7`): extracts `霜钟古国` BEFORE hitting BWIKI API (1 API call!)
+    const beforeQuestionCount = apiQueries.length;
+    const questionRes = await engine.search({
+      query: '霜钟古国的历史是什么样的？',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(apiQueries.length - beforeQuestionCount).toBe(1);
+    expect(apiQueries[apiQueries.length - 1]).toBe('霜钟古国');
+    expect(questionRes.data?.results[0]?.title).toBe('霜钟古国');
+    expect(questionRes.data?.dropped_terms).toEqual(['的历史是什么样的']);
+    expect(validateSearchOutput(questionRes)).toBe(true);
+
+    // 4. Two independent unlisted Chinese typos (`U4`): both recover via safe prefix_trim
+    const typo1 = await engine.search({
+      query: '星穹密约因',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(typo1.data?.fallback_applied).toEqual({
+      type: 'prefix_trim',
+      effective_query: '星穹密约',
+    });
+    expect(typo1.data?.results[0]?.title).toBe('北境密卷');
+    expect(validateSearchOutput(typo1)).toBe(true);
+
+    const typo2 = await engine.search({
+      query: '云塔古卷错',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(typo2.data?.fallback_applied).toEqual({
+      type: 'prefix_trim',
+      effective_query: '云塔古卷',
+    });
+    expect(typo2.data?.results[0]?.title).toBe('云塔古卷残编');
+    expect(validateSearchOutput(typo2)).toBe(true);
+  });
+
+  it('v0.2 Phase 2B (zero-alias + isolated section_hint): boosts primary lore carriers over domains, supports entry_types filter, emits NO_SEARCH_MATCH diagnostics, and honors section_hint', async () => {
+    const clock = new VirtualClock(800_000);
+    const circuit = new SessionCircuitBreaker({ clock });
+
+    const transport = new MockTransport((req) => {
+      if (req.url.includes('/ys/api.php')) {
+        const q = new URL(req.url).searchParams.get('srsearch') ?? '';
+        if (q === '霜钟') {
+          return jsonResponse({
+            query: {
+              search: [
+                { title: '霜钟之顶', snippet: '祝圣秘境，掉落圣遗物。' },
+                { title: '霜钟馆藏', snippet: '收录三卷古书的书籍合集。' },
+                { title: '霜钟之匣', snippet: '遗落的任务道具。' },
+              ],
+            },
+          });
+        }
+        return jsonResponse({ query: { search: [] } });
+      }
+      return htmlResponse('Not found', 404);
+    });
+
+    const http = new CompliantHttpClient({ transport });
+    const engine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      circuitBreaker: circuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'zh',
+      clock,
+    });
+
+    // 1. Primary-source re-ranking demotes pure domain `霜钟之顶` below book & quest item
+    const ranked = await engine.search({
+      query: '霜钟',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(ranked.data?.results[0]?.title).toBe('霜钟馆藏');
+    expect(ranked.data?.results[1]?.title).toBe('霜钟之匣');
+    expect(ranked.data?.results[2]?.title).toBe('霜钟之顶');
+    expect(validateSearchOutput(ranked)).toBe(true);
+
+    // 2. `entry_types` filter narrows strictly to requested carrier type
+    const booksOnly = await engine.search({
+      query: '霜钟',
+      lang: 'zh',
+      entry_types: ['book'],
+      include_top_outline: false,
+    });
+    expect(booksOnly.data?.results.map((r) => r.title)).toEqual(['霜钟馆藏']);
+    expect(validateSearchOutput(booksOnly)).toBe(true);
+
+    // 3. Zero-hit search emits NO_SEARCH_MATCH warning and actionable zero_match_diagnostics
+    const zeroHit = await engine.search({
+      query: '霜钟',
+      lang: 'zh',
+      entry_types: ['weapon'],
+      include_top_outline: false,
+    });
+    expect(zeroHit.data?.results).toEqual([]);
+    expect(zeroHit.warnings.some((w) => w.code === 'NO_SEARCH_MATCH')).toBe(true);
+    expect(zeroHit.data?.zero_match_diagnostics?.checked_scope).toContain('entry_types=[weapon]');
+    expect(zeroHit.data?.zero_match_diagnostics?.suggestions.length).toBeGreaterThan(0);
+    expect(validateSearchOutput(zeroHit)).toBe(true);
+
+    // 4. Isolated synthetic `section_hint` mechanism test (single synthetic alias entry)
+    const sectionBlocks: string[] = [];
+    for (let i = 1; i <= 14; i++) {
+      const h3 = i === 12 ? '沙尔·北境钟塔' : `子地标${i}`;
+      sectionBlocks.push(
+        `<h2><span class="mw-headline" id="区_${i}">区 ${i}</span></h2><p>简述。</p>` +
+          `<h3><span class="mw-headline" id="${h3}">${h3}</span></h3><p>${h3}记录。</p>`,
+      );
+    }
+    const regionHtml = `<script>RLCONF={"wgTitle":"北境·地理","wgCategories":["地点"],"wgRevisionId":505};</script><div class="mw-parser-output"><p>总览。</p>${sectionBlocks.join('')}</div>`;
+    const hintTransport = new MockTransport((req) => {
+      if (req.url.endsWith(`/ys/${encodeURIComponent('北境·地理')}`)) {
+        return htmlResponse(regionHtml, 200);
+      }
+      return htmlResponse('Not found', 404);
+    });
+    const hintHttp = new CompliantHttpClient({ transport: hintTransport });
+    const hintEngine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: hintHttp, circuitBreaker: circuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: hintHttp, circuitBreaker: circuit, clock }),
+      circuitBreaker: circuit,
+      aliasRegistry: AliasRegistry.fromEntries([
+        {
+          canonical_zh: '北境·地理',
+          canonical_en: 'Northspire Region',
+          section_hint: '沙尔·北境钟塔',
+          variants: ['北境钟塔古国'],
+        },
+      ]),
+      configuredSources: 'zh',
+      clock,
+    });
+
+    const hintRes = await hintEngine.search({
+      query: '北境钟塔古国',
+      lang: 'zh',
+      include_top_outline: true,
+    });
+    expect(hintRes.data?.alias_matched?.section_hint).toBe('沙尔·北境钟塔');
+    expect(hintRes.data?.bilingual_anchor?.section_hint).toBe('沙尔·北境钟塔');
+    expect(hintRes.data?.search_scope).toBe('alias_redirect');
+    expect(
+      hintRes.data?.top_entry_preview?.sections.some(
+        (s) => s.heading === '沙尔·北境钟塔',
+      ),
+    ).toBe(true);
+    expect(hintRes.data?.top_entry_preview?.sections_truncated).toBe(true);
+    expect(validateSearchOutput(hintRes)).toBe(true);
+  });
+
+  it('Audit B-1/B-2/H-6 regression: strips embedded Chinese quotes, avoids suffix mutilation, protects alias anchor from Tier 3 hijack, runs first-hit 567 CDN fallback, and uses Fandom batch categories for entry_types', async () => {
+    // 1. H-6: Embedded paired Chinese book quotes leave zero dangling brackets
+    expect(normalizeLookupKey('《日月前事》隐喻')).toBe('日月前事 隐喻');
+    expect(analyzeQueryForCoreEntity('《日月前事》隐喻')).toEqual({
+      coreEntity: '日月前事',
+      droppedTerms: ['隐喻'],
+    });
+    expect(analyzeQueryForCoreEntity('《日月前事》 隐喻')).toEqual({
+      coreEntity: '日月前事',
+      droppedTerms: ['隐喻'],
+    });
+
+    // 2. H-6: Concept suffixes (`原文`, `词条`, `是谁`, `介绍`, `时间线`) are cleanly stripped and never prefix-trimmed
+    expect(buildChinesePrefixTrim('日月前事原文')).toBeNull();
+    expect(buildChinesePrefixTrim('温迪词条')).toBeNull();
+    expect(analyzeQueryForCoreEntity('日月前事原文')).toEqual({
+      coreEntity: '日月前事',
+      droppedTerms: ['原文'],
+    });
+    expect(analyzeQueryForCoreEntity('派蒙是谁')).toEqual({
+      coreEntity: '派蒙',
+      droppedTerms: ['是谁'],
+    });
+    expect(analyzeQueryForCoreEntity('法涅斯介绍')).toEqual({
+      coreEntity: '法涅斯',
+      droppedTerms: ['介绍'],
+    });
+    expect(analyzeQueryForCoreEntity('坎瑞亚时间线')).toEqual({
+      coreEntity: '坎瑞亚',
+      droppedTerms: ['时间线'],
+    });
+
+    // 3. B-1: Playable character intros mentioning weapon classes are `character`, not `weapon`; bows are `weapon`
+    expect(
+      inferCandidateEntryType(
+        '钟离',
+        '钟离是《原神》中登场的一名岩元素长柄武器角色。',
+      ),
+    ).toBe('character');
+    expect(
+      inferCandidateEntryType(
+        'Zhongli',
+        'Zhongli is a playable Geo character who uses a polearm.',
+      ),
+    ).toBe('character');
+    expect(inferCandidateEntryType('阿莫斯之弓', '')).toBe('weapon');
+    expect(inferCandidateEntryType("Amos' Bow", '')).toBe('weapon');
+
+    // 4. B-2: Confirmed alias_registry anchor for a non-standalone BWIKI concept is NOT clobbered by Tier 3 Fandom Top-1
+    const clock = new VirtualClock(900_000);
+    const circuit = new SessionCircuitBreaker({ clock });
+    const bwikiApiQueries: string[] = [];
+
+    const transport = new MockTransport((req) => {
+      const parsed = new URL(req.url);
+      if (parsed.hostname === 'genshin-impact.fandom.com') {
+        if (parsed.searchParams.get('list') === 'search') {
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: 'Orthant of Persona',
+                  snippet: 'Mentions the Seal of Chymical Marriage.',
+                },
+              ],
+            },
+          });
+        }
+        if (parsed.searchParams.get('action') === 'parse') {
+          return jsonResponse({
+            parse: {
+              title: 'Orthant of Persona',
+              revid: 777,
+              categories: [{ category: 'Quests' }],
+              text: '<div class="mw-parser-output"><h2><span id="Other_Languages">Other Languages</span></h2><table><tr><td>Chinese (Simplified)</td><td><span lang="zh-Hans">人格之象限</span></td></tr></table></div>',
+            },
+          });
+        }
+      }
+      if (parsed.hostname === 'wiki.biligame.com' && parsed.pathname === '/ys/api.php') {
+        const q = parsed.searchParams.get('srsearch') ?? '';
+        bwikiApiQueries.push(q);
+        if (q === '密合之约印') {
+          return jsonResponse({
+            query: {
+              search: [
+                { title: '藻海的寻踪', snippet: '提及密合之约印。' },
+              ],
+            },
+          });
+        }
+        return jsonResponse({ query: { search: [] } });
+      }
+      return htmlResponse('Not found', 404);
+    });
+
+    const http = new CompliantHttpClient({ transport });
+    const engine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      circuitBreaker: circuit,
+      aliasRegistry: AliasRegistry.fromEntries([
+        {
+          canonical_zh: '密合之约印',
+          canonical_en: 'Seal of Chymical Marriage',
+        },
+      ]),
+      configuredSources: 'both',
+      clock,
+    });
+
+    const aliasRes = await engine.search({
+      query: '密合之约印',
+      lang: 'both',
+      include_top_outline: false,
+    });
+    expect(aliasRes.data?.bilingual_anchor?.zh).toBe('密合之约印');
+    expect(aliasRes.data?.bilingual_anchor?.en).toBe('Seal of Chymical Marriage');
+    expect(aliasRes.data?.bilingual_anchor?.source).toBe('alias_registry');
+    expect(bwikiApiQueries).toEqual(['密合之约印']);
+    expect(validateSearchOutput(aliasRes)).toBe(true);
+
+    // 5. B-1: Fandom batch `prop=categories` classifies a real book without "book" keyword in title/snippet
+    const catTransport = new MockTransport((req) => {
+      const parsed = new URL(req.url);
+      if (parsed.hostname === 'genshin-impact.fandom.com') {
+        if (parsed.searchParams.get('list') === 'search') {
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: 'Dawn and Dusk',
+                  snippet: 'In the beginning, the heavens and seas were parted.',
+                },
+                {
+                  title: 'Broken Relic',
+                  snippet: 'An ancient shard left in the ruins.',
+                },
+              ],
+            },
+          });
+        }
+        if (parsed.searchParams.get('prop') === 'categories') {
+          return jsonResponse({
+            query: {
+              pages: [
+                {
+                  title: 'Dawn and Dusk',
+                  categories: [{ title: 'Category:Enkanomiya Books' }],
+                },
+                {
+                  title: 'Broken Relic',
+                  categories: [{ title: 'Category:Quest Items' }],
+                },
+              ],
+            },
+          });
+        }
+      }
+      return htmlResponse('Not found', 404);
+    });
+    const catHttp = new CompliantHttpClient({ transport: catTransport });
+    const catCircuit = new SessionCircuitBreaker({ clock });
+    const catEngine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: catHttp, circuitBreaker: catCircuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: catHttp, circuitBreaker: catCircuit, clock }),
+      circuitBreaker: catCircuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'en',
+      clock,
+    });
+    const bookSearchRes = await catEngine.search({
+      query: 'Dawn and Dusk',
+      lang: 'en',
+      entry_types: ['book'],
+      include_top_outline: false,
+    });
+    expect(bookSearchRes.data?.results.map((r) => r.title)).toEqual(['Dawn and Dusk']);
+    expect(validateSearchOutput(bookSearchRes)).toBe(true);
+
+    // 6. H-6: Triggering first-hit BWIKI 567 immediately runs CDN fallback instead of returning empty results
+    const first567Circuit = new SessionCircuitBreaker({ clock });
+    const cdnPageHtml =
+      '<script>RLCONF={"wgTitle":"雾钟","wgCategories":["地点"],"wgRevisionId":601};</script><div class="mw-parser-output"><p>雾钟词条简介。</p></div>';
+    const first567Transport = new MockTransport((req) => {
+      if (req.url.includes('/ys/api.php')) {
+        return htmlResponse('Rate limited', 567);
+      }
+      if (req.url.endsWith(`/ys/${encodeURIComponent('雾钟')}`)) {
+        return htmlResponse(cdnPageHtml, 200);
+      }
+      return htmlResponse('Not found', 404);
+    });
+    const first567Http = new CompliantHttpClient({ transport: first567Transport });
+    const first567Engine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: first567Http, circuitBreaker: first567Circuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: first567Http, circuitBreaker: first567Circuit, clock }),
+      circuitBreaker: first567Circuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'zh',
+      clock,
+    });
+    const first567Res = await first567Engine.search({
+      query: '雾钟 银松',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(first567Res.error).toBeNull();
+    expect(first567Res.degraded).toBe(true);
+    expect(first567Res.warnings.some((w) => w.code === 'BWIKI_API_COOLDOWN_ACTIVE')).toBe(true);
+    expect(first567Res.data?.results.map((r) => r.title)).toEqual(['雾钟']);
+    expect(validateSearchOutput(first567Res)).toBe(true);
+  });
+
+  it('v0.2 Phase 5B: returns RATE_LIMITED_COOLDOWN (with switch hint) instead of ALL_SOURCES_UNAVAILABLE when alternate source is healthy, emits QUERY_TERMS_DROPPED on dropped entity terms, and falls back to Fandom sectionsnippet', async () => {
+    const clock = new VirtualClock(900_000);
+    const circuit = new SessionCircuitBreaker({ clock });
+    // Both bwiki_api AND bwiki_page are in cooldown, while Fandom is completely healthy
+    circuit.recordFailure('bwiki_api', 'http_567');
+    circuit.recordFailure('bwiki_page', 'http_567');
+
+    const transport = new MockTransport((req) => {
+      if (req.url.includes('genshin-impact.fandom.com/api.php')) {
+        const parsed = new URL(req.url);
+        if (parsed.searchParams.get('list') === 'search') {
+          expect(parsed.searchParams.get('srprop')).toContain('sectionsnippet');
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: 'Lantern Watch',
+                  snippet: '',
+                  sectionsnippet: 'Recovered via sectionsnippet fallback.',
+                  timestamp: '2026-12-20T00:00:00Z',
+                },
+              ],
+            },
+          });
+        }
+      }
+      if (req.url.includes('/ys/api.php')) {
+        const q = new URL(req.url).searchParams.get('srsearch') ?? '';
+        if (q === '银松守望者' || q === '银松守望者古国') {
+          return jsonResponse({
+            query: {
+              search: [{ title: q, snippet: '虚构角色词条。' }],
+            },
+          });
+        }
+        return jsonResponse({ query: { search: [] } });
+      }
+      return htmlResponse('Not found', 404);
+    });
+
+    const http = new CompliantHttpClient({ transport });
+    const engineBoth = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      circuitBreaker: circuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'both',
+      clock,
+    });
+
+    // 1. lang="zh" during full BWIKI cooldown with healthy Fandom -> RATE_LIMITED_COOLDOWN + switch hint (NOT ALL_SOURCES_UNAVAILABLE)
+    const zhDuringCooldown = await engineBoth.search({
+      query: '雾钟回廊',
+      lang: 'zh',
+    });
+    expect(zhDuringCooldown.error?.code).toBe('RATE_LIMITED_COOLDOWN');
+    expect(zhDuringCooldown.error?.source).toBe('bwiki');
+    expect(zhDuringCooldown.error?.message).toContain('lang="both"');
+    const apiCooldownWarn = zhDuringCooldown.warnings.find(
+      (w) => w.code === 'BWIKI_API_COOLDOWN_ACTIVE',
+    );
+    expect(apiCooldownWarn?.message).toContain('CDN page reads are in cooldown');
+    expect(apiCooldownWarn?.message).not.toContain(
+      'Direct CDN page reads and local cache remain available',
+    );
+    expect(validateSearchOutput(zhDuringCooldown)).toBe(true);
+
+    // 2. Fandom search uses sectionsnippet fallback when snippet is empty
+    const fandomRes = await engineBoth.search({
+      query: 'Lantern Watch',
+      lang: 'en',
+      include_top_outline: false,
+    });
+    expect(fandomRes.error).toBeNull();
+    expect(fandomRes.data?.results[0]?.snippet).toContain(
+      'Recovered via sectionsnippet fallback.',
+    );
+    expect(validateSearchOutput(fandomRes)).toBe(true);
+
+    // 3. multiword_split dropping a substantive entity emits QUERY_TERMS_DROPPED warning
+    const cleanCircuit = new SessionCircuitBreaker({ clock });
+    const engineZh = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: http, circuitBreaker: cleanCircuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: http, circuitBreaker: cleanCircuit, clock }),
+      circuitBreaker: cleanCircuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'zh',
+      clock,
+    });
+    const droppedEntityRes = await engineZh.search({
+      query: '雾钟 银松守望者',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(droppedEntityRes.error).toBeNull();
+    expect(droppedEntityRes.data?.dropped_terms).toContain('雾钟');
+    const dropWarn = droppedEntityRes.warnings.find(
+      (w) => w.code === 'QUERY_TERMS_DROPPED',
+    );
+    expect(dropWarn).toBeDefined();
+    expect(dropWarn?.message).toContain('雾钟');
+    expect(dropWarn?.message).toContain('find_lore_relations');
+    expect(validateSearchOutput(droppedEntityRes)).toBe(true);
+
+    // 4. Stripping a pure concept suffix (`银松守望者身份` or `银松守望者的身世`) does NOT spam QUERY_TERMS_DROPPED
+    const conceptSuffixRes = await engineZh.search({
+      query: '银松守望者身份',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(conceptSuffixRes.error).toBeNull();
+    expect(conceptSuffixRes.data?.dropped_terms).toEqual(['身份']);
+    expect(
+      conceptSuffixRes.warnings.some((w) => w.code === 'QUERY_TERMS_DROPPED'),
+    ).toBe(false);
+    expect(validateSearchOutput(conceptSuffixRes)).toBe(true);
+
+    const possessiveConceptRes = await engineZh.search({
+      query: '银松守望者古国的历史',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(possessiveConceptRes.error).toBeNull();
+    expect(possessiveConceptRes.data?.dropped_terms).toEqual(['的历史']);
+    expect(
+      possessiveConceptRes.warnings.some(
+        (w) => w.code === 'QUERY_TERMS_DROPPED',
+      ),
+    ).toBe(false);
+    expect(validateSearchOutput(possessiveConceptRes)).toBe(true);
+
+    // 5. Non-cooldown BWIKI failure (circuit CLOSED) while Fandom healthy returns SOURCE_TIMEOUT (NOT RATE_LIMITED_COOLDOWN 0s)
+    const nonCdCircuit = new SessionCircuitBreaker({ clock });
+    const nonCdTransport = new MockTransport((req) => {
+      if (req.url.includes('/ys/api.php')) {
+        return jsonResponse({ error: { code: 'internal_api_error', info: 'temporary error' } });
+      }
+      return htmlResponse('Not found', 404);
+    });
+    const nonCdHttp = new CompliantHttpClient({ transport: nonCdTransport });
+    const nonCdEngine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: nonCdHttp, circuitBreaker: nonCdCircuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: nonCdHttp, circuitBreaker: nonCdCircuit, clock }),
+      circuitBreaker: nonCdCircuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'both',
+      clock,
+    });
+    const nonCdRes = await nonCdEngine.search({
+      query: '雾钟回廊',
+      lang: 'zh',
+    });
+    expect(nonCdRes.error?.code).toBe('SOURCE_TIMEOUT');
+    expect(nonCdRes.error?.retry_after_seconds).toBeUndefined();
+    expect(nonCdRes.error?.message).toContain('lang="both"');
+    expect(validateSearchOutput(nonCdRes)).toBe(true);
+  });
+
+  it('v0.2 RC2: serializes BWIKI page+API via host gate, links bwiki_page 567 to bwiki_api (zero double-567 in one search), avoids false NO_SEARCH_MATCH on fallback 567, and builds Fandom top_entry_preview on lang="en"', async () => {
+    // 1. Host-level serial gate prevents concurrent page + API hits and caps burst queue depth
+    const gateClock = new VirtualClock(1_000_000);
+    const gateCircuit = new SessionCircuitBreaker({ clock: gateClock });
+    let activeBwiki = 0;
+    let peakActiveBwiki = 0;
+    const hitTimes: number[] = [];
+
+    const gateTransport = new MockTransport(async (req) => {
+      activeBwiki += 1;
+      peakActiveBwiki = Math.max(peakActiveBwiki, activeBwiki);
+      hitTimes.push(gateClock.now());
+      await Promise.resolve();
+      activeBwiki -= 1;
+      if (req.url.includes('/ys/api.php')) {
+        return jsonResponse({
+          query: { search: [{ title: '虚构条目', snippet: '摘要' }] },
+        });
+      }
+      return htmlResponse(
+        '<div class="mw-parser-output"><p>虚构正文。</p></div>',
+        200,
+      );
+    });
+
+    const gateBwiki = new BwikiProvider({
+      httpClient: new CompliantHttpClient({ transport: gateTransport }),
+      circuitBreaker: gateCircuit,
+      clock: gateClock,
+    });
+
+    const burstSettled = await Promise.allSettled([
+      gateBwiki.fetchPage('虚构页面一'),
+      gateBwiki.search('虚构查询一', 5),
+      gateBwiki.fetchPage('虚构页面二'),
+      gateBwiki.fetchPage('虚构页面三'),
+      gateBwiki.fetchPage('虚构页面四'),
+      gateBwiki.fetchPage('虚构页面五'),
+    ]);
+
+    expect(peakActiveBwiki).toBe(1);
+    const fulfilled = burstSettled.filter((r) => r.status === 'fulfilled');
+    const rejected = burstSettled.filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(4);
+    expect(rejected).toHaveLength(2);
+    for (let i = 1; i < hitTimes.length; i++) {
+      expect(hitTimes[i]! - hitTimes[i - 1]!).toBeGreaterThanOrEqual(1_200);
+    }
+    // Queue overflow does NOT trip the 180s circuit breaker
+    expect(gateCircuit.getSnapshot('bwiki_page').state).toBe('CLOSED');
+
+    // 2. Asymmetric linkage: Tier 2 CDN HTTP 567 links to bwiki_api so single search_lore hits BWIKI once (zero double-567) and includes known English title hint
+    const linkClock = new VirtualClock(2_000_000);
+    const linkCircuit = new SessionCircuitBreaker({ clock: linkClock });
+    const linkTransport = new MockTransport((req) => {
+      if (req.url.includes('wiki.biligame.com')) {
+        return htmlResponse('Blocked 567', 567);
+      }
+      return htmlResponse('Not found', 404);
+    });
+    const linkHttp = new CompliantHttpClient({ transport: linkTransport });
+    const linkEngine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({
+        httpClient: linkHttp,
+        circuitBreaker: linkCircuit,
+        clock: linkClock,
+      }),
+      fandomProvider: new FandomProvider({
+        httpClient: linkHttp,
+        circuitBreaker: linkCircuit,
+        clock: linkClock,
+      }),
+      circuitBreaker: linkCircuit,
+      aliasRegistry: AliasRegistry.fromEntries([
+        {
+          canonical_zh: '北境·地理',
+          canonical_en: 'Northspire Region',
+          section_hint: '沙尔·北境钟塔',
+          variants: ['北境钟塔'],
+        },
+      ]),
+      configuredSources: 'both',
+      clock: linkClock,
+    });
+
+    const firstHop567 = await linkEngine.search({
+      query: '北境钟塔',
+      lang: 'zh',
+    });
+    // Strictly 1 BWIKI HTTP request (Tier 2 CDN only; Tier 4 API was skipped!)
+    expect(linkTransport.requests).toHaveLength(1);
+    expect(linkCircuit.getSnapshot('bwiki_page').state).toBe('OPEN');
+    expect(linkCircuit.getSnapshot('bwiki_api').state).toBe('OPEN');
+    expect(firstHop567.error?.code).toBe('RATE_LIMITED_COOLDOWN');
+    expect(firstHop567.error?.message).toContain('Northspire Region');
+    expect(validateSearchOutput(firstHop567)).toBe(true);
+
+    // 3. id:12781 regression: initial empty search + fallback HTTP 567 returns RATE_LIMITED_COOLDOWN (NO false NO_SEARCH_MATCH) and skips narrative-clause CDN probes
+    const clauseClock = new VirtualClock(3_000_000);
+    const clauseCircuit = new SessionCircuitBreaker({ clock: clauseClock });
+    let apiAttempt = 0;
+    const clauseTransport = new MockTransport((req) => {
+      if (req.url.includes('/ys/api.php')) {
+        apiAttempt += 1;
+        if (apiAttempt === 1) {
+          return jsonResponse({ query: { search: [] } });
+        }
+        return htmlResponse('Blocked 567', 567);
+      }
+      return htmlResponse('Unexpected CDN probe', 567);
+    });
+    const clauseHttp = new CompliantHttpClient({ transport: clauseTransport });
+    const clauseEngine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({
+        httpClient: clauseHttp,
+        circuitBreaker: clauseCircuit,
+        clock: clauseClock,
+      }),
+      fandomProvider: new FandomProvider({
+        httpClient: clauseHttp,
+        circuitBreaker: clauseCircuit,
+        clock: clauseClock,
+      }),
+      circuitBreaker: clauseCircuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'both',
+      clock: clauseClock,
+    });
+
+    const clauseRes = await clauseEngine.search({
+      query: '作画的少女 留下了这样的话',
+      lang: 'zh',
+    });
+    expect(clauseRes.error?.code).toBe('RATE_LIMITED_COOLDOWN');
+    expect(
+      clauseRes.warnings.some((w) => w.code === 'NO_SEARCH_MATCH'),
+    ).toBe(false);
+    // Narrative clause "留下了这样的话" was filtered out -> zero hopeless CDN probes
+    const cdnProbes = clauseTransport.requests.filter(
+      (r) =>
+        r.url.includes('wiki.biligame.com/ys/') && !r.url.includes('/api.php'),
+    );
+    expect(cdnProbes.every((r) => !decodeURIComponent(r.url).includes('留下了这样的话'))).toBe(
+      true,
+    );
+    expect(validateSearchOutput(clauseRes)).toBe(true);
+
+    // 4. lang="en" high-confidence Fandom hit builds top_entry_preview and backfills empty snippet
+    const enClock = new VirtualClock(4_000_000);
+    const enCircuit = new SessionCircuitBreaker({ clock: enClock });
+    const fandomHtml = readFixture('fx-mix-02-fandom-editorial-blockquote.html');
+    const enTransport = new MockTransport((req) => {
+      const parsed = new URL(req.url);
+      if (parsed.searchParams.get('list') === 'search') {
+        return jsonResponse({
+          query: {
+            search: [
+              {
+                title: 'Silverpine Observer',
+                snippet: '',
+                timestamp: '2026-12-10T10:00:00Z',
+              },
+            ],
+          },
+        });
+      }
+      if (parsed.searchParams.get('action') === 'parse') {
+        return jsonResponse({
+          parse: {
+            title: 'Silverpine Observer',
+            revid: 441200,
+            categories: [{ category: 'Historical_Characters' }],
+            text: fandomHtml,
+          },
+        });
+      }
+      return htmlResponse('Not found', 404);
+    });
+    const enHttp = new CompliantHttpClient({ transport: enTransport });
+    const enEngine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({
+        httpClient: enHttp,
+        circuitBreaker: enCircuit,
+        clock: enClock,
+      }),
+      fandomProvider: new FandomProvider({
+        httpClient: enHttp,
+        circuitBreaker: enCircuit,
+        clock: enClock,
+      }),
+      circuitBreaker: enCircuit,
+      aliasRegistry: AliasRegistry.fromEntries([
+        {
+          canonical_zh: '银松观察者',
+          canonical_en: 'Silverpine Observer',
+        },
+      ]),
+      configuredSources: 'both',
+      clock: enClock,
+    });
+
+    const enRes = await enEngine.search({
+      query: 'Silverpine Observer',
+      lang: 'en',
+      include_top_outline: true,
+    });
+    expect(enRes.error).toBeNull();
+    expect(enRes.data?.top_entry_preview).not.toBeNull();
+    expect(enRes.data?.top_entry_preview?.sections.length).toBeGreaterThan(0);
+    expect(enRes.data?.results[0]?.snippet.length).toBeGreaterThan(0);
+    expect(validateSearchOutput(enRes)).toBe(true);
   });
 });

@@ -18,6 +18,7 @@ export * from './core/parser/section-reader.js';
 export * from './core/parser/page-parser.js';
 export * from './core/search/aliases.js';
 export * from './core/search/search-engine.js';
+export * from './core/search/relation-engine.js';
 export * from './core/service/lore-service.js';
 export * from './config/runtime-config.js';
 export * from './config/provenance-rules.js';

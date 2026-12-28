@@ -12,6 +12,7 @@ aliases:
       - "Before Sun & Moon"
   - canonical_zh: "蒙德·地理"
     canonical_en: "Sal Vindagnyr"
+    section_hint: "沙尔·芬德尼尔"
     variants:
       - "沙尔·芬德尼尔"
       - "沙尔・芬德尼尔"
@@ -55,12 +56,6 @@ aliases:
     canonical_en: "Ronova"
     variants:
       - "死之执政"
-  - canonical_zh: "密合之约印"
-    canonical_en: "Seal of Chymical Marriage"
-    variants:
-      - "密合之约因"
-      - "密合之约"
-      - "Seal of Binding"
   - canonical_zh: "大慈树王"
     canonical_en: "Greater Lord Rukkhadevata"
     variants:

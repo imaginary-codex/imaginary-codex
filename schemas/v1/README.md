@@ -14,11 +14,14 @@ This directory contains the versioned **JSON Schema (Draft 2020-12)** contracts 
 | `get-entry-outline.output.schema.json` | Output envelope schema for `get_entry_outline`. |
 | `read-entry-sections.input.schema.json` | Self-contained input schema for `read_entry_sections`. |
 | `read-entry-sections.output.schema.json` | Output envelope schema for `read_entry_sections`. |
+| `find-lore-relations.input.schema.json` | Self-contained input schema for `find_lore_relations` (`v0.2`). |
+| `find-lore-relations.output.schema.json` | Output envelope schema for `find_lore_relations` (`v0.2`). |
 
 ## Versioning & Compatibility
 
-- All responses carry `"schema_version": "1.0"`.
-- Additive optional fields or new enum values in future `v1.x` minor releases (such as `find_lore_relations` in `v0.2` or `max_version` filtering in `v1.0`) will preserve backward compatibility for existing `1.0` consumers.
+- All responses carry `"schema_version": "1.0"` and optional `"duration_ms"` latency telemetry.
+- Additive optional fields or new enum values in `v1.x` minor releases (such as `find_lore_relations`, `bilingual_anchor`, `section_headings`, and `max_bytes` in `v0.2`, or `max_version` filtering in `v1.0`) preserve full backward compatibility for existing `1.0` consumers.
+- On single-page Fandom parse reads, `revision_timestamp` may be `null` while `revision_id`, `game_version`, and `change_history` provide revision and release provenance.
 - Breaking field removals or semantic changes will be published under a new major directory (`schemas/v2/`).
 - Tool `*.input.schema.json` files intentionally avoid external `$ref`s so MCP clients can ingest them directly without external dereferencing.
 

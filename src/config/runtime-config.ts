@@ -5,6 +5,7 @@ import {
   BWIKI_API_MIN_REFILL_INTERVAL_MS,
 } from '../core/http/token-bucket.js';
 import { DEFAULT_CIRCUIT_COOLDOWNS_MS } from '../core/http/circuit-breaker.js';
+import { DEFAULT_FANDOM_TIMEOUT_MS } from '../providers/fandom-provider.js';
 
 export type ConfiguredSources = 'zh' | 'en' | 'both';
 
@@ -24,7 +25,6 @@ const DEFAULT_PAGE_TTL_SECONDS = 86_400; // 24h
 const MAX_PAGE_TTL_SECONDS = 604_800; // 7d
 const DEFAULT_SEARCH_TTL_SECONDS = 28_800; // 8h (within 6h-12h range)
 const DEFAULT_CACHE_MAX_BYTES = 100 * 1024 * 1024; // 100 MB
-const DEFAULT_FANDOM_TIMEOUT_MS = 5_000;
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
   if (!raw) {

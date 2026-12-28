@@ -5,6 +5,27 @@ export const BWIKI_API_DEFAULT_REFILL_INTERVAL_MS = 6_000;
 export const BWIKI_API_DEFAULT_BURST_CAPACITY = 2;
 export const BWIKI_API_DEFAULT_MIN_SPACING_MS = 1_000;
 
+export const BWIKI_PAGE_DEFAULT_BURST_CAPACITY = 2;
+export const BWIKI_PAGE_DEFAULT_REFILL_INTERVAL_MS = 3_000;
+export const BWIKI_PAGE_DEFAULT_MIN_SPACING_MS = 1_200;
+
+export const BWIKI_HOST_DEFAULT_MIN_SPACING_MS = 1_200;
+export const BWIKI_HOST_DEFAULT_MAX_QUEUE_DEPTH = 4;
+
+export class RateLimitQueueOverflowError extends Error {
+  public readonly maxQueueDepth: number;
+  public readonly currentPending: number;
+
+  constructor(maxQueueDepth: number, currentPending: number) {
+    super(
+      `Upstream request queue is full (${currentPending}/${maxQueueDepth} pending); reduce parallel batch size to <=2.`,
+    );
+    this.name = 'RateLimitQueueOverflowError';
+    this.maxQueueDepth = maxQueueDepth;
+    this.currentPending = currentPending;
+  }
+}
+
 export interface TokenBucketOptions {
   /** Maximum burst tokens held by the bucket. */
   capacity: number;
@@ -14,6 +35,8 @@ export interface TokenBucketOptions {
   minSpacingMs: number;
   /** Hard lower bound applied to refillIntervalMs (optional safety clamp). */
   minRefillIntervalMs?: number;
+  /** Optional upper bound on total active + queued callers before fast-failing. */
+  maxQueueDepth?: number;
   /** Injectable clock for deterministic testing. */
   clock?: Clock;
 }
@@ -26,12 +49,14 @@ export class TokenBucketRateLimiter {
   public readonly capacity: number;
   public readonly refillIntervalMs: number;
   public readonly minSpacingMs: number;
+  public readonly maxQueueDepth: number | null;
   public readonly maxConcurrency = 1 as const;
 
   private readonly clock: Clock;
   private tokens: number;
   private lastRefillTime: number;
   private lastGrantTime: number | null = null;
+  private pendingCount = 0;
   private queueTail: Promise<void> = Promise.resolve();
 
   constructor(options: TokenBucketOptions) {
@@ -42,6 +67,10 @@ export class TokenBucketRateLimiter {
     this.capacity = Math.floor(options.capacity);
     this.refillIntervalMs = Math.max(clampFloor, Math.floor(options.refillIntervalMs));
     this.minSpacingMs = Math.max(0, Math.floor(options.minSpacingMs));
+    this.maxQueueDepth =
+      options.maxQueueDepth !== undefined
+        ? Math.max(1, Math.floor(options.maxQueueDepth))
+        : null;
     this.clock = options.clock ?? systemClock;
     this.tokens = this.capacity;
     this.lastRefillTime = this.clock.now();
@@ -95,11 +124,36 @@ export class TokenBucketRateLimiter {
 
   /**
    * Executes `fn` sequentially (maxConcurrency = 1) once a token and spacing slot are granted.
+   * Optional `preFlightCheck` runs at queue head BEFORE waiting or consuming a token, allowing
+   * queued callers to fail fast in 0ms if a circuit breaker opened while queued.
    */
-  public schedule<T>(fn: () => Promise<T>): Promise<T> {
+  public schedule<T>(
+    fn: () => Promise<T>,
+    options?: { preFlightCheck?: () => void },
+  ): Promise<T> {
+    if (
+      this.maxQueueDepth !== null &&
+      this.pendingCount >= this.maxQueueDepth
+    ) {
+      try {
+        options?.preFlightCheck?.();
+      } catch (err) {
+        return Promise.reject(err);
+      }
+      return Promise.reject(
+        new RateLimitQueueOverflowError(this.maxQueueDepth, this.pendingCount),
+      );
+    }
+
+    this.pendingCount += 1;
     const run = async (): Promise<T> => {
-      await this.waitForSlot();
-      return fn();
+      try {
+        options?.preFlightCheck?.();
+        await this.waitForSlot();
+        return await fn();
+      } finally {
+        this.pendingCount = Math.max(0, this.pendingCount - 1);
+      }
     };
 
     const resultPromise = this.queueTail.then(run, run);
@@ -109,6 +163,10 @@ export class TokenBucketRateLimiter {
       () => undefined,
     );
     return resultPromise;
+  }
+
+  public getPendingCount(): number {
+    return this.pendingCount;
   }
 
   public getAvailableTokens(): number {
@@ -136,17 +194,35 @@ export function createBwikiApiRateLimiter(options?: {
 }
 
 /**
- * Polite single-concurrency token-bucket limiter for BWIKI `/ys/<Title>` CDN HTML page reads.
- * Tuned in Phase 3 real-network testing: burst = 3 with 1 s minSpacing and 1 token / 2.5 s steady
- * refill avoids EdgeOne short-window 567 bursts observed under rapid 500 ms back-to-back reads.
+ * Polite single-concurrency token-bucket limiter for BWIKI `/ys/<Title>` page reads:
+ * burst = 2 with 1.2 s minimum spacing and 1 token / 3 s steady refill.
  */
 export function createBwikiPageRateLimiter(options?: {
   clock?: Clock;
 }): TokenBucketRateLimiter {
   return new TokenBucketRateLimiter({
-    capacity: 3,
-    refillIntervalMs: 2_500,
-    minSpacingMs: 1_000,
+    capacity: BWIKI_PAGE_DEFAULT_BURST_CAPACITY,
+    refillIntervalMs: BWIKI_PAGE_DEFAULT_REFILL_INTERVAL_MS,
+    minSpacingMs: BWIKI_PAGE_DEFAULT_MIN_SPACING_MS,
+    clock: options?.clock,
+  });
+}
+
+/**
+ * Host-level shared serial gate across BWIKI page and API channels:
+ * enforces strict global maxConcurrency = 1, shared minimum spacing (1.2 s),
+ * and bounded queue depth (4) so concurrent bursts never hit the host simultaneously.
+ */
+export function createBwikiHostRateLimiter(options?: {
+  clock?: Clock;
+  maxQueueDepth?: number;
+}): TokenBucketRateLimiter {
+  return new TokenBucketRateLimiter({
+    capacity: 1,
+    refillIntervalMs: BWIKI_HOST_DEFAULT_MIN_SPACING_MS,
+    minSpacingMs: BWIKI_HOST_DEFAULT_MIN_SPACING_MS,
+    maxQueueDepth:
+      options?.maxQueueDepth ?? BWIKI_HOST_DEFAULT_MAX_QUEUE_DEPTH,
     clock: options?.clock,
   });
 }

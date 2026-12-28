@@ -59,6 +59,11 @@
     },
     "data": {
       "type": ["object", "null"]
+    },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Total server-side execution duration of this tool call in milliseconds."
     }
   }
 }

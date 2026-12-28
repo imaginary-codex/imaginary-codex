@@ -51,6 +51,11 @@
         { "type": "null" }
       ]
     },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Total server-side execution duration of this tool call in milliseconds."
+    },
     "data": {
       "oneOf": [
         { "type": "null" },
@@ -91,7 +96,8 @@
             "revision_id": { "type": ["integer", "null"] },
             "revision_timestamp": {
               "type": ["string", "null"],
-              "format": "date-time"
+              "format": "date-time",
+              "description": "ISO-8601 revision timestamp when provided by the source (may be null on Fandom single-page parse reads)."
             },
             "game_version": { "type": ["string", "null"] },
             "categories": {
@@ -116,6 +122,9 @@
               "items": { "$ref": "common.schema.json#/$defs/sectionOutlineItem" }
             },
             "has_change_history": { "type": "boolean" },
+            "total_sections": { "type": "integer", "minimum": 0 },
+            "h3_collapsed": { "type": "boolean" },
+            "entry_type": { "$ref": "common.schema.json#/$defs/entryType" },
             "cache_info": {
               "$ref": "common.schema.json#/$defs/cacheInfo"
             }

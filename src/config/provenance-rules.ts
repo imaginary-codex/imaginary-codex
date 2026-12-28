@@ -31,7 +31,7 @@ export const FANDOM_ITEM_CANONICAL_LORE_HEADINGS =
   /^(?:lore|description|story|text(?:\s+in\b.*)?|content|flavor text|item description|piece descriptions?|flower of life|plume of death|sands of eon|goblet of eonothem|circlet of logos)$/i;
 
 export const BWIKI_NOTES_TRIVIA_HEADINGS =
-  /^(?:注释|注记|考据|杂谈|花絮|彩蛋|琐事|参考|参考资料|参考文献|多语言|其他语言|实装记录|更新记录|版本记录|相关词条|导航|图集|画廊)$/;
+  /^(?:注释|注记|考据|人物考据|角色考据|背景考据|杂谈|花絮|彩蛋|琐事|琐闻|备注|参考|参考资料|参考文献|多语言|其他语言|实装记录|更新记录|版本记录|更新日志|历史变更|版本沿革|文本修改|修改记录|历史版本|\d+\.\d+(?:\.\d+)?版本(?:改动|更新|调整)|相关词条|导航|图集|画廊)$/;
 
 export const BWIKI_QUEST_DIALOGUE_HEADINGS =
   /^(?:任务剧情|剧情对话|任务对话|对话剧情|剧情文本|过场动画|剧情内容|任务流程与对话)$/;
@@ -40,7 +40,7 @@ export const BWIKI_ITEM_CANONICAL_LORE_HEADINGS =
   /^(?:故事|武器故事|圣遗物故事|介绍|描述|道具描述|物品描述|背景故事|生之花|死之羽|时之沙|空之杯|理之冠|文本|正文|内容)$/;
 
 export const BWIKI_BOOK_NON_LORE_HEADINGS =
-  /^(?:获取|获取方式|获取途径|位置|简介|概述|目录|背景|相关|评价|画廊|图集|注释|注记|考据|杂谈|参考|参考资料|多语言|其他语言|更新记录|版本记录|实装记录|导航)$/;
+  /^(?:获取|获取方式|获取途径|位置|简介|概述|目录|背景|相关|评价|画廊|图集|注释|注记|考据|杂谈|参考|参考资料|多语言|其他语言|更新记录|版本记录|实装记录|更新日志|历史变更|版本沿革|文本修改|修改记录|历史版本|\d+\.\d+(?:\.\d+)?版本(?:改动|更新|调整)|导航)$/;
 
 export const BWIKI_EDITORIAL_HEADINGS =
   /^(?:简介|概述|背景|历史|经历|角色关系|相关剧情|词条简介|生平|设定|考据分析|剧情汇总|人物简介|角色简介|词条概述|概要|相关人物|关联剧情|未实装.*)$/;

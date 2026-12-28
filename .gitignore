@@ -19,3 +19,7 @@ Thumbs.db
 # Coverage & test artifacts
 coverage/
 *.log
+
+# Local harness test artifacts
+.dsh-local/
+.dsh-acl-recovery/

@@ -211,7 +211,115 @@ export function extractBwikiGameVersion($: CheerioAPI): string | null {
 }
 
 /**
- * Extracts Fandom `Change History` entries and infers the earliest release `game_version`.
+ * Parses a dotted game version string (e.g. `3.2` or `3.2.1`) into a comparable
+ * 2- or 3-element integer tuple matching `common.schema.json#/$defs/changeHistoryItem`.
+ */
+export function parseNumericVersion(version: string): number[] | undefined {
+  const match = version.trim().match(/^(\d+)\.(\d+)(?:\.(\d+))?$/);
+  if (!match || !match[1] || !match[2]) {
+    return undefined;
+  }
+  const major = Number.parseInt(match[1], 10);
+  const minor = Number.parseInt(match[2], 10);
+  if (!Number.isInteger(major) || !Number.isInteger(minor) || major < 0 || minor < 0) {
+    return undefined;
+  }
+  if (match[3] !== undefined) {
+    const patch = Number.parseInt(match[3], 10);
+    if (Number.isInteger(patch) && patch >= 0) {
+      return [major, minor, patch];
+    }
+  }
+  return [major, minor];
+}
+
+/**
+ * Compares two version strings numerically (ascending).
+ */
+export function compareVersionsAsc(a: string, b: string): number {
+  const aParts = parseNumericVersion(a) ?? a.split('.').map(Number);
+  const bParts = parseNumericVersion(b) ?? b.split('.').map(Number);
+  for (let i = 0; i < Math.max(aParts.length, bParts.length); i++) {
+    const av = aParts[i] ?? 0;
+    const bv = bParts[i] ?? 0;
+    if (av !== bv) {
+      return av - bv;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Classifies a Change History entry into a coarse category (`release`, `text_revision`,
+ * `lore_update`, or `other`) to aid Irminsul / text-revision auditing and future `max_version` filtering.
+ */
+export function classifyChangeHistoryCategory(
+  summary: string,
+): NonNullable<ChangeHistoryItem['category']> {
+  const text = normalizeInlineText(summary);
+  if (!text) {
+    return 'other';
+  }
+
+  // Check text_revision first because entries like "Version 3.2: Changed description after Irminsul"
+  // are specifically text/name revisions rather than initial releases.
+  if (
+    /\b(?:reworded|renamed|corrected|typo|mistranslat(?:ed|ion)|old:|new:|text\s+(?:was\s+)?(?:changed|updated|revised|modified|adjusted)|(?:changed|updated|revised|modified|adjusted)\s+(?:the\s+)?(?:text|dialogue|description|wording|name|title|story)|(?:description|dialogue|text|name|title|wording)\s+(?:was|were)\s+(?:changed|updated|revised|modified|adjusted))\b/i.test(
+      text,
+    ) ||
+    /(?:文本修改|文本调整|文案修改|更名|改名|(?:修改|更正|调整|变更)(?:了)?(?:部分)?(?:描述|对话|台词|文本|文案|名称|词条|介绍))/.test(
+      text,
+    )
+  ) {
+    return 'text_revision';
+  }
+
+  if (
+    /\b(?:was\s+released|released\b|introduced\b|debuted\b|implemented\b|added\s+to\s+the\s+game)\b/i.test(
+      text,
+    ) ||
+    /(?:实装|正式上线|上线|首次(?:登场|出现|实装|加入)|加入游戏)/.test(text)
+  ) {
+    return 'release';
+  }
+
+  if (
+    /\b(?:lore|character\s+story|voice-?over|mention|unlocked|added\s+(?:new\s+)?(?:dialogue|story|voice|lore|book|volume|entry|lines?))\b/i.test(
+      text,
+    ) ||
+    /(?:新增(?:剧情|故事|语音|台词|书卷|条目|任务|描述)|补充(?:剧情|设定|文本)|解锁(?:故事|语音))/.test(
+      text,
+    )
+  ) {
+    return 'lore_update';
+  }
+
+  return 'other';
+}
+
+function buildChangeHistoryItem(
+  version: string,
+  summary: string,
+): ChangeHistoryItem {
+  const numericVersion = parseNumericVersion(version);
+  return {
+    version,
+    summary,
+    category: classifyChangeHistoryCategory(summary),
+    ...(numericVersion ? { numeric_version: numericVersion } : {}),
+  };
+}
+
+const FANDOM_CH_UI_CHROME_REGEX =
+  /\[\s*(?:edit\s+history|create\s+new\s+history|create\s+history)\s*\]/gi;
+
+function cleanChangeHistoryText(raw: string): string {
+  return normalizeInlineText(raw.replace(FANDOM_CH_UI_CHROME_REGEX, ''));
+}
+
+/**
+ * Extracts Fandom `Change History` entries (supporting both grouped `.change-history-content`
+ * version headers + `<ul>` revision lists and flat list/header layouts) and infers earliest `game_version`.
  */
 export function extractFandomChangeHistory($: CheerioAPI): {
   items: ChangeHistoryItem[];
@@ -219,9 +327,22 @@ export function extractFandomChangeHistory($: CheerioAPI): {
 } {
   const items: ChangeHistoryItem[] = [];
   const seen = new Set<string>();
+  const headerVersions: string[] = [];
 
-  const pushEntry = (rawLine: string) => {
-    const cleaned = normalizeInlineText(rawLine);
+  const addItem = (version: string, rawSummary: string) => {
+    const summary = cleanChangeHistoryText(rawSummary);
+    if (!summary) {
+      return;
+    }
+    const key = `${version}::${summary}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      items.push(buildChangeHistoryItem(version, summary));
+    }
+  };
+
+  const pushFlatEntry = (rawLine: string) => {
+    const cleaned = cleanChangeHistoryText(rawLine);
     if (!cleaned) {
       return;
     }
@@ -232,23 +353,94 @@ export function extractFandomChangeHistory($: CheerioAPI): {
       return;
     }
     const version = verMatch[1];
-    const summary = cleaned
-      .replace(/^(?:Version\s+|v\.?\s*)?\d+\.\d+(?:\.\d+)?\s*[-–—:：]?\s*/i, '')
-      .trim() || cleaned;
+    const summary =
+      cleaned
+        .replace(/^(?:Version\s+|v\.?\s*)?\d+\.\d+(?:\.\d+)?\s*[-–—:：]?\s*/i, '')
+        .trim() || cleaned;
 
-    const key = `${version}::${summary}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      items.push({ version, summary });
-    }
+    addItem(version, summary);
   };
 
-  // Case 1: Dedicated `.change-history` wrapper
-  $('.change-history li, .change-history p, .change-history tr').each(
-    (_idx, el) => {
-      pushEntry($(el).text());
-    },
-  );
+  // Case 1A: Structured `.change-history-content` (grouped version label + <ul><li> details)
+  const contentBox = $('.change-history .change-history-content').first();
+  if (contentBox.length > 0) {
+    let currentVersion: string | null = null;
+    contentBox.contents().each((_idx, node) => {
+      const el = $(node);
+      const tag = node.type === 'tag' ? node.name.toLowerCase() : null;
+      if (!tag) {
+        const textOnly = cleanChangeHistoryText(el.text());
+        const verOnly = textOnly.match(
+          /^(?:Version\s+|v\.?\s*)?(\d+\.\d+(?:\.\d+)?)$/i,
+        );
+        if (verOnly && verOnly[1]) {
+          currentVersion = verOnly[1];
+        }
+        return;
+      }
+
+      if (tag === 'hr') {
+        currentVersion = null;
+        return;
+      }
+
+      if (tag === 'ul' || tag === 'ol') {
+        if (currentVersion !== null) {
+          el.children('li').each((_liIdx, li) => {
+            const liText = cleanChangeHistoryText($(li).text());
+            if (liText) {
+              addItem(currentVersion!, liText);
+            }
+          });
+        } else {
+          el.children('li').each((_liIdx, li) => pushFlatEntry($(li).text()));
+        }
+        return;
+      }
+
+      const blockText = cleanChangeHistoryText(el.text());
+      const verOnly = blockText.match(
+        /^(?:Version\s+|v\.?\s*)?(\d+\.\d+(?:\.\d+)?)$/i,
+      );
+      if (verOnly && verOnly[1]) {
+        currentVersion = verOnly[1];
+      } else if (blockText) {
+        if (currentVersion !== null) {
+          addItem(currentVersion, blockText);
+        } else {
+          pushFlatEntry(blockText);
+        }
+      }
+    });
+  }
+
+  // Case 1B: `.change-history-header` (e.g. "Introduced in Version 1.0 • Released in Version 3.2")
+  const headerBox = $('.change-history .change-history-header').first();
+  if (headerBox.length > 0) {
+    const headerText = cleanChangeHistoryText(headerBox.text());
+    const segments = headerText
+      .split(/[•·]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const seg of segments) {
+      const m = seg.match(/(?:Version\s+|v\.?\s*)?(\d+\.\d+(?:\.\d+)?)\b/i);
+      if (m && m[1]) {
+        headerVersions.push(m[1]);
+        if (items.length === 0) {
+          addItem(m[1], seg);
+        }
+      }
+    }
+  }
+
+  // Case 1C: Flat `.change-history` wrapper (custom/legacy layouts)
+  if (items.length === 0) {
+    $('.change-history li, .change-history p, .change-history tr').each(
+      (_idx, el) => {
+        pushFlatEntry($(el).text());
+      },
+    );
+  }
 
   // Case 2: Under `#Change_History` heading
   if (items.length === 0) {
@@ -269,9 +461,9 @@ export function extractFandomChangeHistory($: CheerioAPI): {
         }
         const listItems = cursor.find('li');
         if (listItems.length > 0) {
-          listItems.each((_i, li) => pushEntry($(li).text()));
+          listItems.each((_i, li) => pushFlatEntry($(li).text()));
         } else {
-          pushEntry(cursor.text());
+          pushFlatEntry(cursor.text());
         }
         cursor = cursor.next();
       }
@@ -279,20 +471,134 @@ export function extractFandomChangeHistory($: CheerioAPI): {
   }
 
   let gameVersion: string | null = null;
-  if (items.length > 0) {
-    // Sort versions ascending (major.minor.patch) so the earliest appearance/release is always chosen
-    const sorted = [...items].sort((a, b) => {
-      const aParts = a.version.split('.').map(Number);
-      const bParts = b.version.split('.').map(Number);
-      for (let i = 0; i < Math.max(aParts.length, bParts.length); i++) {
-        const av = aParts[i] ?? 0;
-        const bv = bParts[i] ?? 0;
-        if (av !== bv) {
-          return av - bv;
-        }
+  const allVersions = [
+    ...items.map((i) => i.version),
+    ...headerVersions,
+  ];
+  if (allVersions.length > 0) {
+    const sorted = [...allVersions].sort((a, b) => compareVersionsAsc(a, b));
+    gameVersion = sorted[0] ?? null;
+  }
+
+  return { items, gameVersion };
+}
+
+const BWIKI_CHANGE_HISTORY_HEADING_PATTERN =
+  /^(?:更新记录|版本记录|实装记录|文本修改|修改记录|历史版本|更新日志|历史变更|版本沿革|\d+\.\d+(?:\.\d+)?版本(?:改动|更新|调整))$/;
+
+const BWIKI_VERSIONED_CHANGE_HEADING_PATTERN =
+  /^(\d+\.\d+(?:\.\d+)?)版本(?:改动|更新|调整)$/;
+
+/**
+ * Extracts explicit BWIKI version-history sections (`更新记录` / `版本记录` / `实装记录` /
+ * `文本修改` / `更新日志` / `历史变更` / `版本沿革` / `X.Y版本改动`)
+ * without synthesizing entries from single infobox `实装版本` rows.
+ */
+export function extractBwikiChangeHistory($: CheerioAPI): {
+  items: ChangeHistoryItem[];
+  gameVersion: string | null;
+} {
+  const items: ChangeHistoryItem[] = [];
+  const seen = new Set<string>();
+
+  const pushEntry = (rawLine: string, defaultVersion: string | null) => {
+    const cleaned = normalizeInlineText(rawLine);
+    if (!cleaned) {
+      return;
+    }
+    const verMatch = cleaned.match(
+      /(?:Version\s+|v\.?\s*|版本\s*)?(\d+\.\d+(?:\.\d+)?)(?:\s*版本)?/i,
+    );
+    const version = verMatch?.[1] ?? defaultVersion;
+    if (!version) {
+      return;
+    }
+    const summary = verMatch?.[1]
+      ? cleaned
+          .replace(
+            /^(?:Version\s+|v\.?\s*|版本\s*)?\d+\.\d+(?:\.\d+)?(?:\s*版本)?\s*[-–—:：]?\s*/i,
+            '',
+          )
+          .trim() || cleaned
+      : cleaned;
+
+    const key = `${version}::${summary}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      items.push(buildChangeHistoryItem(version, summary));
+    }
+  };
+
+  $('h2, h3').each((_idx, el) => {
+    const headingEl = $(el);
+    const headingClone = headingEl.clone();
+    headingClone.find('.mw-editsection').remove();
+    const headingText = normalizeInlineText(headingClone.text());
+    if (!BWIKI_CHANGE_HISTORY_HEADING_PATTERN.test(headingText)) {
+      return;
+    }
+
+    const headingVersionMatch = headingText.match(
+      BWIKI_VERSIONED_CHANGE_HEADING_PATTERN,
+    );
+    const defaultVersion = headingVersionMatch?.[1] ?? null;
+
+    const headingLevel = headingEl.prop('tagName')?.toLowerCase() === 'h3' ? 3 : 2;
+    const startNode = headingEl.parent().hasClass('mw-heading')
+      ? headingEl.parent()
+      : headingEl;
+    let cursor = startNode.next();
+
+    while (cursor.length > 0) {
+      const tag = cursor.prop('tagName')?.toLowerCase();
+      if (
+        tag === 'h2' ||
+        cursor.hasClass('mw-heading2') ||
+        cursor.find('h2').length > 0
+      ) {
+        break;
       }
-      return 0;
-    });
+      if (
+        headingLevel === 3 &&
+        (tag === 'h3' ||
+          cursor.hasClass('mw-heading3') ||
+          cursor.find('h3').length > 0)
+      ) {
+        break;
+      }
+
+      const listItems = cursor.find('li');
+      const tableRows = cursor.find('tr');
+      if (listItems.length > 0) {
+        listItems.each((_i, li) => pushEntry($(li).text(), defaultVersion));
+      } else if (tableRows.length > 0) {
+        tableRows.each((_i, tr) => {
+          const cells = $(tr).children('th, td');
+          if (cells.length >= 2) {
+            const first = normalizeInlineText(cells.eq(0).text());
+            const rest = cells
+              .slice(1)
+              .toArray()
+              .map((c) => normalizeInlineText($(c).text()))
+              .filter(Boolean)
+              .join(' ');
+            pushEntry(`${first} ${rest}`.trim(), defaultVersion);
+          } else {
+            pushEntry($(tr).text(), defaultVersion);
+          }
+        });
+      } else {
+        pushEntry(cursor.text(), defaultVersion);
+      }
+      cursor = cursor.next();
+    }
+  });
+
+  let gameVersion: string | null = null;
+  if (items.length > 0) {
+    const sorted = [...items].sort((a, b) =>
+      compareVersionsAsc(a.version, b.version),
+    );
     gameVersion = sorted[0]?.version ?? null;
   }
 
@@ -500,6 +806,11 @@ export function extractDocumentMetadata(params: {
     const categoriesArr = Array.from(categoriesSet);
     hasBeiluBreadcrumb = detectBwikiBeiluBreadcrumb($, categoriesArr);
     gameVersion = extractBwikiGameVersion($);
+    const bwikiCh = extractBwikiChangeHistory($);
+    changeHistory = bwikiCh.items;
+    if (gameVersion === null && bwikiCh.gameVersion !== null) {
+      gameVersion = bwikiCh.gameVersion;
+    }
   } else {
     const ch = extractFandomChangeHistory($);
     changeHistory = ch.items;

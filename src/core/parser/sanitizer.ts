@@ -83,7 +83,6 @@ const BWIKI_NOISE_SELECTORS = [
   '.itemhover .iteminfo',
   'a.new[title^="文件:"]',
   'a.new[title^="File:"]',
-  '.main-line-wrap',
 ].join(', ');
 
 const HIDDEN_STYLE_REGEX =
@@ -178,14 +177,23 @@ export function sanitizeContentDom(
 
   // Remove inline-hidden elements (`display:none`, `visibility:hidden`, etc.)
   root.find('[style]').each((_idx, el) => {
-    const style = $(el).attr('style') ?? '';
+    const $el = $(el);
+    const style = $el.attr('style') ?? '';
     if (HIDDEN_STYLE_REGEX.test(style)) {
-      // Never strip an intentional in-body dialogue fold wrapper's content if explicitly marked
-      const cls = ($(el).attr('class') ?? '').toLowerCase();
-      if (cls.includes('mw-collapsible-content') || cls.includes('bwiki-fold-content')) {
+      // Preserve intentional in-body dialogue fold panels and tabbed artifact/lore containers
+      // (strictly excluding navigation boxes so hidden prompt-injection spans stay stripped).
+      const cls = ($el.attr('class') ?? '').toLowerCase();
+      if (
+        cls.includes('mw-collapsible-content') ||
+        cls.includes('bwiki-fold-content') ||
+        cls.includes('ys-collapse-content') ||
+        (cls.includes('resp-tab-content') &&
+          $el.closest('.resp-tabs-container').length > 0 &&
+          $el.closest('.navbox, .bwiki-navbox').length === 0)
+      ) {
         return;
       }
-      $(el).remove();
+      $el.remove();
     }
   });
 
@@ -204,6 +212,19 @@ export function sanitizeContentDom(
     });
   } else {
     root.find(BWIKI_NOISE_SELECTORS).remove();
+
+    // Strip non-lore `.main-line-wrap` layout shells while preserving `.main-line-wrap.relic`
+    // and any wrapper holding tabbed artifact/lore stories (`.resp-tabs-container .story`).
+    root.find('.main-line-wrap').each((_idx, el) => {
+      const $el = $(el);
+      if (
+        $el.hasClass('relic') ||
+        $el.find('.resp-tabs-container .story, .resp-tab-content .story').length > 0
+      ) {
+        return;
+      }
+      $el.remove();
+    });
 
     // Remove leaked raw-CSS-only `<p>` nodes (e.g. `html { scroll-padding-top: 33.3%; }`)
     root.children('p').each((_idx, el) => {

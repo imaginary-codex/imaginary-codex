@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://imaginary-codex.dev/schemas/v1/read-entry-sections.input.schema.json",
   "title": "read_entry_sections Input Schema",
-  "description": "Input parameters for the read_entry_sections MCP tool (self-contained for broad MCP client compatibility). Supply section_ids, keyword, or cursor.",
+  "description": "Input parameters for the read_entry_sections MCP tool (self-contained for broad MCP client compatibility). IMPORTANT: In addition to title and source, you MUST provide at least one selector: section_ids, section_headings, keyword, or cursor.",
   "type": "object",
   "additionalProperties": false,
   "required": ["title", "source"],
@@ -27,6 +27,16 @@
         "minLength": 1
       },
       "description": "One or more section_id values returned by get_entry_outline or search_lore top_entry_preview for batch reading."
+    },
+    "section_headings": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Optional heading or anchor titles (e.g., from disambiguation_targets or citations) resolved server-side to matching sections without an extra get_entry_outline call."
     },
     "keyword": {
       "type": "string",
@@ -56,6 +66,23 @@
       "type": "boolean",
       "default": false,
       "description": "Attach parsed Change History entries when present on the page."
+    },
+    "include_internal_links": {
+      "type": "boolean",
+      "default": false,
+      "description": "Attach extracted internal_links arrays inside returned sections. Defaults to false to keep total JSON payloads compact across strict MCP clients."
+    },
+    "max_bytes": {
+      "type": "integer",
+      "minimum": 2048,
+      "maximum": 24576,
+      "default": 15360,
+      "description": "Approximate total serialized JSON byte guard covering content, citations, and metadata."
+    },
+    "auto_expand_short_entry": {
+      "type": "boolean",
+      "default": true,
+      "description": "When requesting __lead__ on a short item/weapon/artifact page (<600 total tokens), automatically include or hint the primary description/story section (s1) to prevent missed lore text."
     }
   }
 }

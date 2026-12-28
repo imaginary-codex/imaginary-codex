@@ -1,6 +1,6 @@
-import { ProxyAgent, request as undiciRequest, type Dispatcher } from 'undici';
+import { Agent, ProxyAgent, request as undiciRequest, type Dispatcher } from 'undici';
 
-export const DEFAULT_PACKAGE_VERSION = '0.1.0';
+export const DEFAULT_PACKAGE_VERSION = '0.2.0';
 export const DEFAULT_REPOSITORY_URL =
   'https://github.com/imaginary-codex/imaginary-codex';
 
@@ -69,7 +69,7 @@ export function buildHonestUserAgent(
 
 /**
  * Runtime compliance assertion invoked before every outbound request.
- * Enforces honest custom User-Agent, zero browser UA spoofing, and zero Referer/spoofed headers.
+ * Enforces honest custom User-Agent, no browser UA spoofing, and no forged request headers.
  */
 export function assertCompliantHeaders(headers: Record<string, string>): void {
   let ua: string | undefined;
@@ -102,7 +102,10 @@ export function assertCompliantHeaders(headers: Record<string, string>): void {
   }
 }
 
-function shouldBypassProxy(targetUrl: string, noProxyEnv: string | undefined): boolean {
+export function shouldBypassProxy(
+  targetUrl: string,
+  noProxyEnv: string | undefined,
+): boolean {
   if (!noProxyEnv) {
     return false;
   }
@@ -116,8 +119,21 @@ function shouldBypassProxy(targetUrl: string, noProxyEnv: string | undefined): b
     if (entry === '*') {
       return true;
     }
-    const clean = entry.startsWith('.') ? entry.slice(1) : entry;
-    if (hostname === clean || hostname.endsWith(`.${clean}`)) {
+    let clean = entry;
+    // Strip leading wildcard (`*.example.com`) and leading dot (`.example.com`)
+    if (clean.startsWith('*.')) {
+      clean = clean.slice(2);
+    } else if (clean.startsWith('.')) {
+      clean = clean.slice(1);
+    }
+    // Strip optional `:port` suffix (ignoring bracketed IPv6 literals)
+    if (!clean.startsWith('[')) {
+      const colonIdx = clean.lastIndexOf(':');
+      if (colonIdx > 0 && /^\d+$/.test(clean.slice(colonIdx + 1))) {
+        clean = clean.slice(0, colonIdx);
+      }
+    }
+    if (clean && (hostname === clean || hostname.endsWith(`.${clean}`))) {
       return true;
     }
   }
@@ -126,16 +142,22 @@ function shouldBypassProxy(targetUrl: string, noProxyEnv: string | undefined): b
 
 export class UndiciHttpTransport implements HttpTransport {
   private readonly proxyAgents = new Map<string, ProxyAgent>();
+  private readonly directAgent: Agent;
   private readonly env: NodeJS.ProcessEnv;
 
   constructor(env: NodeJS.ProcessEnv = process.env) {
     this.env = env;
+    // Short keep-alive avoids stale socket closures ("other side closed") across 6-10s polite intervals
+    this.directAgent = new Agent({
+      keepAliveTimeout: 4_000,
+      keepAliveMaxTimeout: 4_000,
+    });
   }
 
-  private getDispatcher(targetUrl: string): Dispatcher | undefined {
+  private getDispatcher(targetUrl: string): Dispatcher {
     const noProxy = this.env.NO_PROXY ?? this.env.no_proxy;
     if (shouldBypassProxy(targetUrl, noProxy)) {
-      return undefined;
+      return this.directAgent;
     }
 
     const isHttps = targetUrl.startsWith('https://');
@@ -144,12 +166,16 @@ export class UndiciHttpTransport implements HttpTransport {
       : (this.env.HTTP_PROXY ?? this.env.http_proxy);
 
     if (!proxyUrl) {
-      return undefined;
+      return this.directAgent;
     }
 
     let agent = this.proxyAgents.get(proxyUrl);
     if (!agent) {
-      agent = new ProxyAgent(proxyUrl);
+      agent = new ProxyAgent({
+        uri: proxyUrl,
+        keepAliveTimeout: 4_000,
+        keepAliveMaxTimeout: 4_000,
+      });
       this.proxyAgents.set(proxyUrl, agent);
     }
     return agent;
@@ -203,7 +229,7 @@ export interface CompliantHttpClientOptions {
 
 /**
  * Unified outbound HTTP client enforcing project request etiquette:
- * honest custom User-Agent, zero Referer/spoofed headers, and MediaWiki maxlag=5.
+ * honest custom User-Agent, no forged request headers, and MediaWiki maxlag=5.
  */
 export class CompliantHttpClient {
   public readonly userAgent: string;

@@ -1,6 +1,7 @@
 import type {
   CacheInfo,
   CitationItem,
+  KeywordMatchInfo,
   PaginationInfo,
   ReadEntrySectionsData,
   ReadEntrySectionsInput,
@@ -8,20 +9,43 @@ import type {
   TokenBudget,
   WarningItem,
 } from '../contracts/v1.js';
-import { estimateTokens, normalizeInlineText } from './text-utils.js';
+import {
+  estimateTokens,
+  normalizeInlineText,
+  normalizeMiddleDot,
+} from './text-utils.js';
 import type { ParsedPage, ParsedSection } from './types.js';
 
 export const DEFAULT_MAX_TOKENS = 4_000;
 export const MIN_MAX_TOKENS = 500;
 export const HARD_MAX_TOKENS_CAP = 6_000;
-const KEYWORD_CONTEXT_RADIUS_BLOCKS = 3;
+
+export const DEFAULT_MAX_BYTES = 15_360;
+export const MIN_MAX_BYTES = 2_048;
+export const HARD_MAX_BYTES_CAP = 24_576;
+
+export const SHORT_ENTRY_LEAD_MAX_TOKENS = 80;
+export const SHORT_ENTRY_TOTAL_MAX_TOKENS = 600;
+export const SHORT_ENTRY_CARRIER_LEAD_MAX_TOKENS = 160;
+export const SHORT_ENTRY_CARRIER_L1_MAX_TOKENS = 600;
+export const EMPTY_SHELL_LEAD_MAX_TOKENS = 60;
+
+const KEYWORD_CONTEXT_RADIUS_LINES = 3;
+const MAX_SINGLE_LINE_CHARS_FOR_WINDOW = 420;
+
+function computeEnvelopeOverheadReserveBytes(maxBytes: number): number {
+  return Math.min(640, Math.max(360, Math.floor(maxBytes * 0.05)));
+}
+
+const SHORT_ENTRY_NON_BODY_HEADING_PATTERN =
+  /^(?:gallery|other languages|references|navigation|external links?|video guides?|soundtracks?|change history|see also|trivia|notes?|how to obtain|obtain|availability|画廊|图集|多语言|其他语言|参考资料|参考文献|参考|导航|实装记录|更新记录|版本记录|更新日志|历史变更|版本沿革|文本修改|修改记录|历史版本|\d+\.\d+(?:\.\d+)?版本(?:改动|更新|调整)|相关词条|注记|注释|彩蛋|杂谈|花絮|琐事|琐闻|备注|获取|获取方式|获取途径|基本信息|基础信息|属性|详细面板|突破材料|推荐角色|目录)$/i;
 
 interface CursorPayload {
   v: 1;
   e: string; // entry_id
   r: number | null; // revision_id
   m: 'sections' | 'keyword_window' | 'subsection_window';
-  s?: string[]; // section_ids
+  s?: string[]; // resolved section_ids
   k?: string; // keyword
   si: number; // section list index
   bo: number; // block offset within section (or window index for keyword mode)
@@ -76,9 +100,74 @@ function decodeCursor(raw: string): CursorPayload {
   return cursor;
 }
 
+/**
+ * Normalizes a section heading or anchor string for case-insensitive,
+ * middle-dot-agnostic, underscore-agnostic matching.
+ */
+export function normalizeSectionLookupKey(raw: string): string {
+  let decoded = raw.trim().replace(/^#+/, '');
+  if (decoded.includes('%')) {
+    try {
+      decoded = decodeURIComponent(decoded);
+    } catch {
+      // Keep original text if not valid percent-encoding
+    }
+  }
+  return normalizeMiddleDot(decoded.replace(/_/g, ' ')).toLowerCase();
+}
+
+/**
+ * Resolves a human heading or HTML anchor fragment (e.g. `沙尔·芬德尼尔`, `Volume_1`, `#日月前事`)
+ * to a parsed `section_id` on the given page, or `null` if no section matches.
+ */
+export function resolveSectionIdByHeading(
+  page: ParsedPage,
+  headingOrAnchor: string,
+): string | null {
+  const key = normalizeSectionLookupKey(headingOrAnchor);
+  if (!key) {
+    return null;
+  }
+
+  // 1. Exact match on section_id, heading, or anchor
+  for (const sec of page.sections) {
+    if (
+      sec.section_id.toLowerCase() === key ||
+      normalizeSectionLookupKey(sec.heading) === key ||
+      (sec.anchor && normalizeSectionLookupKey(sec.anchor) === key)
+    ) {
+      return sec.section_id;
+    }
+  }
+
+  // 2. Prefix match on heading or anchor
+  const prefixMatches = page.sections.filter((sec) => {
+    const h = normalizeSectionLookupKey(sec.heading);
+    const a = sec.anchor ? normalizeSectionLookupKey(sec.anchor) : '';
+    return h.startsWith(key) || (a.length > 0 && a.startsWith(key));
+  });
+  if (prefixMatches.length > 0) {
+    const h2First = prefixMatches.find((s) => s.level === 2);
+    return (h2First ?? prefixMatches[0])?.section_id ?? null;
+  }
+
+  // 3. Substring match on heading or anchor
+  const containsMatches = page.sections.filter((sec) => {
+    const h = normalizeSectionLookupKey(sec.heading);
+    const a = sec.anchor ? normalizeSectionLookupKey(sec.anchor) : '';
+    return h.includes(key) || (a.length > 0 && a.includes(key));
+  });
+  if (containsMatches.length > 0) {
+    const h2First = containsMatches.find((s) => s.level === 2);
+    return (h2First ?? containsMatches[0])?.section_id ?? null;
+  }
+
+  return null;
+}
+
 function getSectionBlocks(section: ParsedSection): string[] {
   if (section.blocks.length > 0) {
-    return section.blocks;
+    return section.blocks.filter(Boolean);
   }
   if (section.content.trim().length === 0) {
     return [];
@@ -87,6 +176,60 @@ function getSectionBlocks(section: ParsedSection): string[] {
     .split(/\n{2,}/)
     .map((b) => b.trim())
     .filter(Boolean);
+}
+
+/**
+ * Splits oversized single-line paragraphs into sentence/chunk segments so
+ * keyword windowing never dumps an entire 20KB+ wall of text on one hit.
+ */
+function splitLongLineForWindow(line: string): string[] {
+  if (line.length <= MAX_SINGLE_LINE_CHARS_FOR_WINDOW) {
+    return [line];
+  }
+
+  // Split after Chinese sentence punctuation without requiring spaces, and after ASCII `.!?` with whitespace
+  // so decimal version numbers (e.g. `3.2`) are never split mid-token.
+  const sentenceParts = line
+    .split(/(?<=[。！？；])\s*|(?<=[.!?])\s+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  const OVERLAP_CHARS = 24;
+  const chunks: string[] = [];
+  for (const part of sentenceParts.length > 1 ? sentenceParts : [line]) {
+    if (part.length <= MAX_SINGLE_LINE_CHARS_FOR_WINDOW) {
+      chunks.push(part);
+      continue;
+    }
+    let offset = 0;
+    while (offset < part.length) {
+      const end = Math.min(part.length, offset + MAX_SINGLE_LINE_CHARS_FOR_WINDOW);
+      chunks.push(part.slice(offset, end).trim());
+      if (end >= part.length) {
+        break;
+      }
+      offset = Math.max(offset + 1, end - OVERLAP_CHARS);
+    }
+  }
+  return chunks.filter(Boolean);
+}
+
+/**
+ * Extracts granular lines/segments from a section for true line-level keyword windowing.
+ */
+function getSectionLines(section: ParsedSection): string[] {
+  const blocks = getSectionBlocks(section);
+  const lines: string[] = [];
+  for (const block of blocks) {
+    const rawLines = block
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    for (const rawLine of rawLines) {
+      lines.push(...splitLongLineForWindow(rawLine));
+    }
+  }
+  return lines;
 }
 
 /**
@@ -110,6 +253,32 @@ function sliceOversizedBlock(block: string, tokenLimit: number): string {
     }
   }
   return best || block.slice(0, 1);
+}
+
+/**
+ * Truncates text cleanly so its UTF-8 serialized JSON string byte length stays <= `byteBudget`.
+ */
+export function sliceTextToByteBudget(text: string, byteBudget: number): string {
+  if (byteBudget <= 8) {
+    return '';
+  }
+  if (Buffer.byteLength(JSON.stringify(text), 'utf8') <= byteBudget) {
+    return text;
+  }
+  let lo = 1;
+  let hi = text.length;
+  let best = '';
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = `${text.slice(0, mid).trimEnd()}…`;
+    if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') <= byteBudget) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
 }
 
 /**
@@ -167,33 +336,85 @@ function resolveTargetSections(
 
 interface KeywordWindowSlice {
   section: ParsedSection;
-  blocks: string[];
+  lines: string[];
   windowIndex: number;
 }
 
+interface KeywordSearchComputation {
+  terms: string[];
+  matchedTerms: string[];
+  totalMatchedLines: number;
+  windows: KeywordWindowSlice[];
+}
+
 /**
- * Builds merged surrounding context windows (`±3` blocks) around keyword matches
- * inside target sections (or across all sections if `section_ids` omitted).
+ * Parses a keyword query string into case-insensitive OR search terms.
+ */
+function parseKeywordTerms(keyword: string): Array<{ raw: string; normalized: string }> {
+  const rawParts = keyword
+    .split(/[\s　,，、|]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+
+  const terms: Array<{ raw: string; normalized: string }> = [];
+  const seen = new Set<string>();
+  for (const raw of rawParts) {
+    const normalized = normalizeMiddleDot(normalizeInlineText(raw)).toLowerCase();
+    if (!normalized || seen.has(normalized)) {
+      continue;
+    }
+    seen.add(normalized);
+    terms.push({ raw, normalized });
+  }
+  return terms;
+}
+
+/**
+ * Builds merged surrounding line-level context windows (`±3` lines) around
+ * case-insensitive OR keyword matches inside target sections.
  */
 function buildKeywordWindows(
   sections: ParsedSection[],
   keyword: string,
-): KeywordWindowSlice[] {
-  const needle = normalizeInlineText(keyword).toLowerCase();
-  if (!needle) {
-    return [];
+): KeywordSearchComputation {
+  const parsedTerms = parseKeywordTerms(keyword);
+  if (parsedTerms.length === 0) {
+    return {
+      terms: [],
+      matchedTerms: [],
+      totalMatchedLines: 0,
+      windows: [],
+    };
   }
 
   const slices: KeywordWindowSlice[] = [];
+  const matchedTermsOrdered: string[] = [];
+  const matchedTermSet = new Set<string>();
+  let totalMatchedLines = 0;
 
   for (const section of sections) {
-    const blocks = getSectionBlocks(section);
+    const lines = getSectionLines(section);
     const hitIndices: number[] = [];
 
-    for (let i = 0; i < blocks.length; i++) {
-      const block = blocks[i];
-      if (block && block.toLowerCase().includes(needle)) {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line) {
+        continue;
+      }
+      const normLine = normalizeMiddleDot(line).toLowerCase();
+      let lineMatched = false;
+      for (const term of parsedTerms) {
+        if (normLine.includes(term.normalized)) {
+          lineMatched = true;
+          if (!matchedTermSet.has(term.raw)) {
+            matchedTermSet.add(term.raw);
+            matchedTermsOrdered.push(term.raw);
+          }
+        }
+      }
+      if (lineMatched) {
         hitIndices.push(i);
+        totalMatchedLines += 1;
       }
     }
 
@@ -201,11 +422,11 @@ function buildKeywordWindows(
       continue;
     }
 
-    // Merge overlapping [start, end] ranges
+    // Merge overlapping [start, end] line ranges
     const ranges: Array<[number, number]> = [];
     for (const hit of hitIndices) {
-      const start = Math.max(0, hit - KEYWORD_CONTEXT_RADIUS_BLOCKS);
-      const end = Math.min(blocks.length - 1, hit + KEYWORD_CONTEXT_RADIUS_BLOCKS);
+      const start = Math.max(0, hit - KEYWORD_CONTEXT_RADIUS_LINES);
+      const end = Math.min(lines.length - 1, hit + KEYWORD_CONTEXT_RADIUS_LINES);
       const prev = ranges[ranges.length - 1];
       if (prev && start <= prev[1] + 1) {
         prev[1] = Math.max(prev[1], end);
@@ -217,13 +438,18 @@ function buildKeywordWindows(
     ranges.forEach(([start, end], idx) => {
       slices.push({
         section,
-        blocks: blocks.slice(start, end + 1),
+        lines: lines.slice(start, end + 1),
         windowIndex: idx,
       });
     });
   }
 
-  return slices;
+  return {
+    terms: parsedTerms.map((t) => t.raw),
+    matchedTerms: matchedTermsOrdered,
+    totalMatchedLines,
+    windows: slices,
+  };
 }
 
 /**
@@ -258,9 +484,88 @@ function collectReferencedCitations(
 }
 
 /**
+ * Finds primary lore/description body section(s) on a short item/weapon/artifact entry
+ * when the caller only requested `__lead__` (prevents missed `s1`/`s4` lore text even when
+ * metadata tables like `Other Languages` or weapon ascension tables push total page tokens > 600).
+ */
+function detectShortEntryBodySubsections(page: ParsedPage): ParsedSection[] {
+  if (page.is_disambiguation) {
+    return [];
+  }
+
+  const lead = page.sections.find((s) => s.section_id === '__lead__');
+  if (!lead) {
+    return [];
+  }
+
+  const candidates = page.sections.filter(
+    (s) =>
+      s.section_id !== '__lead__' &&
+      s.content.trim().length > 0 &&
+      !SHORT_ENTRY_NON_BODY_HEADING_PATTERN.test(s.heading.trim()),
+  );
+  if (candidates.length === 0) {
+    return [];
+  }
+
+  const l1Candidates = candidates.filter(
+    (s) => s.provenance === 'ingame_text_transcribed',
+  );
+
+  // 1. Primary lore carrier pages (item/weapon/artifact): ignore metadata/stats bloat
+  // and auto-include compact L1 description/story sections when lead is concise (<160 tok).
+  if (
+    (page.page_type === 'item' ||
+      page.page_type === 'weapon' ||
+      page.page_type === 'artifact') &&
+    lead.estimated_tokens < SHORT_ENTRY_CARRIER_LEAD_MAX_TOKENS &&
+    l1Candidates.length > 0
+  ) {
+    const l1Tokens = l1Candidates.reduce((sum, s) => sum + s.estimated_tokens, 0);
+    if (l1Tokens <= SHORT_ENTRY_CARRIER_L1_MAX_TOKENS) {
+      return l1Candidates;
+    }
+  }
+
+  // 2. Generic short entries: measure body sections (excluding metadata/navigation headings)
+  const substantiveTokens =
+    lead.estimated_tokens +
+    candidates.reduce((sum, s) => sum + s.estimated_tokens, 0);
+  if (
+    lead.estimated_tokens >= SHORT_ENTRY_LEAD_MAX_TOKENS ||
+    substantiveTokens >= SHORT_ENTRY_TOTAL_MAX_TOKENS
+  ) {
+    return [];
+  }
+
+  if (l1Candidates.length > 0) {
+    return l1Candidates;
+  }
+
+  // Otherwise surface the first substantive H2 body section (e.g. s1)
+  return candidates.slice(0, 1);
+}
+
+/**
+ * Estimates serialized byte length of a `ReadEntrySectionsData` payload plus
+ * a conservative reserve for the surrounding `ResponseEnvelope`.
+ */
+function estimateDataBytesWithEnvelopeReserve(
+  data: ReadEntrySectionsData,
+  maxBytes: number,
+): number {
+  return (
+    Buffer.byteLength(JSON.stringify(data), 'utf8') +
+    computeEnvelopeOverheadReserveBytes(maxBytes)
+  );
+}
+
+/**
  * Reads bounded section content from a `ParsedPage` (zero raw HTML, cache-friendly),
- * supporting batch `section_ids`, `keyword` context windowing, H3 `subsection_window`
- * pagination, strict `max_tokens <= 6000` capping, and base64url `cursor` resumption.
+ * supporting batch `section_ids`, `section_headings` direct resolution, line-level
+ * multi-term OR `keyword` windowing, H3 `subsection_window` pagination, short-entry
+ * `s1` expansion/hints, `max_tokens <= 6000` capping, `max_bytes <= 24576` total
+ * JSON byte guard, and base64url `cursor` resumption.
  */
 export function readParsedEntrySections(
   page: ParsedPage,
@@ -269,14 +574,16 @@ export function readParsedEntrySections(
 ): SectionReadResult {
   const hasSectionIds =
     Array.isArray(input.section_ids) && input.section_ids.length > 0;
+  const hasSectionHeadings =
+    Array.isArray(input.section_headings) && input.section_headings.length > 0;
   const hasKeyword =
     typeof input.keyword === 'string' && input.keyword.trim().length > 0;
   const hasCursor =
     typeof input.cursor === 'string' && input.cursor.trim().length > 0;
 
-  if (!hasSectionIds && !hasKeyword && !hasCursor) {
+  if (!hasSectionIds && !hasSectionHeadings && !hasKeyword && !hasCursor) {
     throw new SectionReaderInputError(
-      'Provide at least one of `section_ids`, `keyword`, or `cursor`. Call `get_entry_outline` first to inspect available section_ids.',
+      'Missing required section selector: provide at least one of `section_ids` (e.g. ["__lead__"] or ["s1"]), `section_headings` (e.g. ["History"]), `keyword`, or `cursor`. Use `section_ids: ["__lead__"]` for an entry overview or call `get_entry_outline` first.',
     );
   }
 
@@ -288,9 +595,15 @@ export function readParsedEntrySections(
     HARD_MAX_TOKENS_CAP,
     Math.max(MIN_MAX_TOKENS, requestedTokens),
   );
+  const maxBytes = Math.min(
+    HARD_MAX_BYTES_CAP,
+    Math.max(MIN_MAX_BYTES, Math.floor(input.max_bytes ?? DEFAULT_MAX_BYTES)),
+  );
 
   const includeCitations = input.include_citations ?? true;
   const includeChangeHistory = input.include_change_history ?? false;
+  const includeInternalLinks = input.include_internal_links ?? false;
+  const autoExpandShortEntry = input.auto_expand_short_entry ?? true;
 
   let cursorState: CursorPayload | null = null;
   if (hasCursor && input.cursor) {
@@ -302,16 +615,89 @@ export function readParsedEntrySections(
     }
   }
 
-  const effectiveSectionIds = cursorState?.s ?? input.section_ids;
+  // Merge section_ids + resolved section_headings (deduplicated, preserving order)
+  let resolvedInputSectionIds: string[] | undefined = cursorState?.s;
+  if (!cursorState) {
+    const mergedIds: string[] = [];
+    const seenIds = new Set<string>();
+    const addId = (id: string) => {
+      if (!seenIds.has(id)) {
+        seenIds.add(id);
+        mergedIds.push(id);
+      }
+    };
+
+    if (hasSectionIds && input.section_ids) {
+      for (const rawId of input.section_ids) {
+        addId(rawId.trim());
+      }
+    }
+    if (hasSectionHeadings && input.section_headings) {
+      for (const heading of input.section_headings) {
+        const resolved = resolveSectionIdByHeading(page, heading);
+        if (resolved) {
+          addId(resolved);
+        }
+      }
+    }
+
+    if (mergedIds.length > 0) {
+      resolvedInputSectionIds = mergedIds;
+    } else if (hasSectionHeadings && !hasKeyword) {
+      const sample = page.sections
+        .slice(0, 8)
+        .map((s) => `${s.section_id}:${s.heading}`)
+        .join(', ');
+      throw new SectionReaderInputError(
+        `None of the requested section_headings (${input.section_headings!.join(', ')}) matched on "${page.canonical_title}". Available sections include: ${sample}.`,
+      );
+    }
+  }
+
+  const effectiveSectionIds = resolvedInputSectionIds;
   const effectiveKeyword = cursorState?.k ?? input.keyword?.trim();
   const warnings: WarningItem[] = [];
 
   const returnedSections: SectionContentItem[] = [];
+  // Tracks cursor coordinates & source blocks for each emitted section/window so final byte-guard
+  // drops or trims can still emit an exact resumption `next_cursor` instead of silently losing text.
+  const returnedSectionCursors: Array<{
+    si: number;
+    bo: number;
+    blocks?: string[];
+  }> = [];
+  let requestedSectionIdsForCursor: string[] | undefined = effectiveSectionIds;
   let estimatedReturned = 0;
   let truncated = false;
+  let truncatedByBytes = false;
   let hasMore = false;
   let nextCursor: string | null = null;
   let windowMode: PaginationInfo['window_mode'];
+  let keywordMatchInfo: KeywordMatchInfo | undefined;
+  let shortEntryHint: string | null = null;
+
+  // Approximate remaining byte budget available for section content while building chunks
+  // (exclude trimmable `change_history` here so section body gets priority; final guard trims change_history first).
+  const basePayloadOverhead =
+    computeEnvelopeOverheadReserveBytes(maxBytes) +
+    Buffer.byteLength(
+      JSON.stringify({
+        entry_id: page.entry_id,
+        title: page.title,
+        canonical_title: page.canonical_title,
+        url: page.url,
+        attribution: page.attribution,
+        cross_lang_titles: page.cross_lang_titles,
+        cache_info: cacheInfo,
+      }),
+      'utf8',
+    ) +
+    280;
+  const contentByteBudget = Math.max(400, maxBytes - basePayloadOverhead);
+  let accumulatedContentBytes = 0;
+
+  const projectLinks = (sec: ParsedSection) =>
+    includeInternalLinks ? sec.internal_links : [];
 
   if (effectiveKeyword && effectiveKeyword.length > 0) {
     windowMode = 'keyword_window';
@@ -320,47 +706,93 @@ export function readParsedEntrySections(
         ? resolveTargetSections(page, effectiveSectionIds).sections
         : page.sections;
 
-    const windows = buildKeywordWindows(scopedSections, effectiveKeyword);
+    const kwResult = buildKeywordWindows(scopedSections, effectiveKeyword);
+    const windows = kwResult.windows;
     const startWindowIdx = cursorState?.bo ?? 0;
 
-    for (let i = startWindowIdx; i < windows.length; i++) {
-      const win = windows[i];
-      if (!win) {
-        continue;
-      }
+    if (windows.length === 0) {
+      const sampleHeadings = page.sections
+        .slice(0, 8)
+        .map((s) => `${s.section_id}:${s.heading}`)
+        .join(', ');
+      warnings.push({
+        code: 'NO_KEYWORD_MATCH',
+        source: page.source_site,
+        message: `No lines matched keyword "${effectiveKeyword}" in "${page.canonical_title}"${effectiveSectionIds?.length ? ` (scoped to ${effectiveSectionIds.join(', ')})` : ''}. Available sections (${page.sections.length} total): ${sampleHeadings}. Pick a section_id/section_heading directly or try an alternate term instead of retrying the same keyword.`,
+      });
+      keywordMatchInfo = {
+        query: effectiveKeyword,
+        matched_terms: [],
+        matched_lines: 0,
+        windows_returned: 0,
+        truncated: false,
+      };
+    } else {
+      for (let i = startWindowIdx; i < windows.length; i++) {
+        const win = windows[i];
+        if (!win) {
+          continue;
+        }
 
-      const contentText = win.blocks.join('\n\n');
-      const cost = estimateTokens(contentText);
+        const contentText = win.lines.join('\n');
+        const cost = estimateTokens(contentText);
+        const rawBytes =
+          Buffer.byteLength(JSON.stringify(contentText), 'utf8') + 260;
 
-      if (
-        returnedSections.length > 0 &&
-        estimatedReturned + cost > appliedCap
-      ) {
-        truncated = true;
-        hasMore = true;
-        nextCursor = encodeCursor({
-          v: 1,
-          e: page.entry_id,
-          r: page.revision_id,
-          m: 'keyword_window',
-          s: effectiveSectionIds,
-          k: effectiveKeyword,
-          si: 0,
-          bo: i,
-        });
-        break;
-      }
+        const exceedsTokens =
+          returnedSections.length > 0 && estimatedReturned + cost > appliedCap;
+        const exceedsBytes =
+          returnedSections.length > 0 &&
+          accumulatedContentBytes + rawBytes > contentByteBudget;
 
-      let finalContent = contentText;
-      let sectionTruncated = false;
-      let finalTokens = cost;
+        if (exceedsTokens || exceedsBytes) {
+          truncated = true;
+          if (exceedsBytes) {
+            truncatedByBytes = true;
+          }
+          hasMore = true;
+          nextCursor = encodeCursor({
+            v: 1,
+            e: page.entry_id,
+            r: page.revision_id,
+            m: 'keyword_window',
+            s: effectiveSectionIds,
+            k: effectiveKeyword,
+            si: 0,
+            bo: i,
+          });
+          break;
+        }
 
-      if (cost > appliedCap) {
-        finalContent = sliceOversizedBlock(contentText, appliedCap);
-        finalTokens = estimateTokens(finalContent);
-        sectionTruncated = true;
-        truncated = true;
-        if (i + 1 < windows.length) {
+        let finalContent = contentText;
+        let sectionTruncated = false;
+        let finalTokens = cost;
+
+        if (cost > appliedCap) {
+          finalContent = sliceOversizedBlock(contentText, appliedCap);
+          finalTokens = estimateTokens(finalContent);
+          sectionTruncated = true;
+          truncated = true;
+        }
+        const remainingBytesForChunk = Math.max(
+          400,
+          contentByteBudget - accumulatedContentBytes - 260,
+        );
+        if (
+          Buffer.byteLength(JSON.stringify(finalContent), 'utf8') >
+          remainingBytesForChunk
+        ) {
+          finalContent = sliceTextToByteBudget(
+            finalContent,
+            remainingBytesForChunk,
+          );
+          finalTokens = estimateTokens(finalContent);
+          sectionTruncated = true;
+          truncated = true;
+          truncatedByBytes = true;
+        }
+
+        if (sectionTruncated && i + 1 < windows.length) {
           hasMore = true;
           nextCursor = encodeCursor({
             v: 1,
@@ -373,36 +805,104 @@ export function readParsedEntrySections(
             bo: i + 1,
           });
         }
+
+        returnedSections.push({
+          section_id: win.section.section_id,
+          anchor: win.section.anchor,
+          heading: win.section.heading,
+          level: win.section.level,
+          url: win.section.url,
+          provenance: win.section.provenance,
+          provenance_reason: win.section.provenance_reason,
+          content: finalContent,
+          estimated_tokens: finalTokens,
+          truncated: sectionTruncated,
+          citation_ids: win.section.citation_ids,
+          internal_links: projectLinks(win.section),
+        });
+        returnedSectionCursors.push({ si: 0, bo: i });
+        estimatedReturned += finalTokens;
+        accumulatedContentBytes +=
+          Buffer.byteLength(JSON.stringify(finalContent), 'utf8') + 260;
+
+        if (sectionTruncated) {
+          break;
+        }
       }
 
-      returnedSections.push({
-        section_id: win.section.section_id,
-        anchor: win.section.anchor,
-        heading: win.section.heading,
-        level: win.section.level,
-        url: win.section.url,
-        provenance: win.section.provenance,
-        provenance_reason: win.section.provenance_reason,
-        content: finalContent,
-        estimated_tokens: finalTokens,
-        truncated: sectionTruncated,
-        citation_ids: win.section.citation_ids,
-        internal_links: win.section.internal_links,
-      });
-      estimatedReturned += finalTokens;
-
-      if (sectionTruncated) {
-        break;
-      }
+      keywordMatchInfo = {
+        query: effectiveKeyword,
+        matched_terms: kwResult.matchedTerms,
+        matched_lines: kwResult.totalMatchedLines,
+        windows_returned: returnedSections.length,
+        truncated: truncated || startWindowIdx + returnedSections.length < windows.length,
+      };
     }
   } else {
-    const requestedIds = effectiveSectionIds ?? [];
+    const requestedIds = [...(effectiveSectionIds ?? [])];
+
+    // Short-entry protection (IMP-03): when requesting `__lead__` alone on a short item/weapon page,
+    // automatically expand or hint the primary body section (e.g. `s1` 描述/故事) so lore isn't missed.
+    if (
+      !cursorState &&
+      requestedIds.length === 1 &&
+      requestedIds[0] === '__lead__'
+    ) {
+      const bodySubsections = detectShortEntryBodySubsections(page);
+      if (bodySubsections.length > 0) {
+        const labelList = bodySubsections
+          .map((s) => `${s.section_id} (${s.heading})`)
+          .join(', ');
+        if (autoExpandShortEntry) {
+          for (const sub of bodySubsections) {
+            requestedIds.push(sub.section_id);
+          }
+          shortEntryHint = `Short entry detected: primary lore text resides in ${labelList} and was automatically included.`;
+        } else {
+          shortEntryHint = `Short entry detected: primary lore text resides in ${labelList}. Read those sections to retrieve the full in-game description/story.`;
+        }
+        warnings.push({
+          code: 'SHORT_ENTRY_BODY_IN_SUBSECTION',
+          source: page.source_site,
+          message: shortEntryHint,
+        });
+      } else if (!page.is_disambiguation && page.sections.length > 1) {
+        // Empty-shell lead fallback (e.g. BWIKI editorial copyright notice or multi-piece artifact lead):
+        // surface available substantive section IDs/headings so callers don't guess blind keywords.
+        const leadSec = page.sections.find((s) => s.section_id === '__lead__');
+        if (leadSec && leadSec.estimated_tokens < EMPTY_SHELL_LEAD_MAX_TOKENS) {
+          const substantiveSections = page.sections.filter(
+            (s) =>
+              s.section_id !== '__lead__' &&
+              !SHORT_ENTRY_NON_BODY_HEADING_PATTERN.test(s.heading.trim()),
+          );
+          const hintPool =
+            substantiveSections.length > 0
+              ? substantiveSections
+              : page.sections.filter((s) => s.section_id !== '__lead__');
+          if (hintPool.length > 0) {
+            const availableSample = hintPool
+              .slice(0, 6)
+              .map((s) => `${s.section_id}:${s.heading}`)
+              .join(', ');
+            shortEntryHint = `Lead section is a brief stub (${leadSec.estimated_tokens} tokens); main content resides in subsections: ${availableSample}. Read those sections via section_ids or section_headings.`;
+            warnings.push({
+              code: 'SHORT_ENTRY_BODY_IN_SUBSECTION',
+              source: page.source_site,
+              message: shortEntryHint,
+            });
+          }
+        }
+      }
+    }
+
     const { sections: targetSections, expandedSubsections } =
       resolveTargetSections(page, requestedIds);
+    requestedSectionIdsForCursor = requestedIds;
 
     if (targetSections.length === 0) {
       throw new SectionReaderInputError(
-        `None of the requested section_ids (${requestedIds.join(', ')}) exist on "${page.canonical_title}". Call get_entry_outline to inspect valid section_ids.`,
+        `None of the requested sections (${requestedIds.join(', ')}) exist on "${page.canonical_title}". Call get_entry_outline to inspect valid section_ids.`,
       );
     }
 
@@ -437,14 +937,17 @@ export function readParsedEntrySections(
             estimated_tokens: 0,
             truncated: false,
             citation_ids: sec.citation_ids,
-            internal_links: sec.internal_links,
+            internal_links: projectLinks(sec),
           });
+          returnedSectionCursors.push({ si: sIdx, bo: 0 });
+          accumulatedContentBytes += 240;
         }
         continue;
       }
 
       const selectedBlocks: string[] = [];
       let sectionTokens = 0;
+      let sectionBytes = 260;
       let sectionTruncated = false;
       let nextBlockIdx = blocks.length;
 
@@ -454,25 +957,43 @@ export function readParsedEntrySections(
           continue;
         }
         const blockCost = estimateTokens(block);
+        const blockBytes = Buffer.byteLength(JSON.stringify(block), 'utf8') + 4;
         const remainingBudget = appliedCap - estimatedReturned - sectionTokens;
+        const remainingBytes =
+          contentByteBudget - accumulatedContentBytes - sectionBytes;
 
-        if (blockCost <= remainingBudget) {
+        if (blockCost <= remainingBudget && blockBytes <= remainingBytes) {
           selectedBlocks.push(block);
           sectionTokens += blockCost;
+          sectionBytes += blockBytes;
           continue;
         }
 
         // If we haven't returned ANY non-empty tokens yet across the entire response,
         // emit a cleanly sliced chunk of this single oversized block so pagination advances.
         if (estimatedReturned === 0 && selectedBlocks.length === 0) {
-          const sliced = sliceOversizedBlock(block, Math.max(100, remainingBudget));
+          let sliced =
+            blockCost > remainingBudget
+              ? sliceOversizedBlock(block, Math.max(100, remainingBudget))
+              : block;
+          if (
+            Buffer.byteLength(JSON.stringify(sliced), 'utf8') >
+            Math.max(400, remainingBytes)
+          ) {
+            sliced = sliceTextToByteBudget(sliced, Math.max(400, remainingBytes));
+            truncatedByBytes = true;
+          }
           selectedBlocks.push(sliced);
           sectionTokens += estimateTokens(sliced);
+          sectionBytes += Buffer.byteLength(JSON.stringify(sliced), 'utf8') + 4;
           sectionTruncated = true;
           nextBlockIdx = bIdx + 1;
           break;
         }
 
+        if (blockBytes > remainingBytes) {
+          truncatedByBytes = true;
+        }
         sectionTruncated = true;
         nextBlockIdx = bIdx;
         break;
@@ -493,9 +1014,15 @@ export function readParsedEntrySections(
           estimated_tokens: actualTokens,
           truncated: sectionTruncated,
           citation_ids: sec.citation_ids,
-          internal_links: sec.internal_links,
+          internal_links: projectLinks(sec),
+        });
+        returnedSectionCursors.push({
+          si: sIdx,
+          bo: firstBlockIdx,
+          blocks: selectedBlocks,
         });
         estimatedReturned += actualTokens;
+        accumulatedContentBytes += sectionBytes;
       }
 
       if (sectionTruncated) {
@@ -531,15 +1058,11 @@ export function readParsedEntrySections(
     }
   }
 
-  if (truncated) {
-    warnings.push({
-      code: 'CONTENT_TRUNCATED_BY_BUDGET',
-      source: page.source_site,
-      message: hasMore
-        ? `Returned content reached the ${appliedCap}-token budget and was truncated. Pass pagination.next_cursor to read the next window.`
-        : `Returned content reached the ${appliedCap}-token budget and was truncated.`,
-    });
-  }
+  let citations = includeCitations
+    ? collectReferencedCitations(page, returnedSections)
+    : [];
+
+  let changeHistory = includeChangeHistory ? [...page.change_history] : [];
 
   if (
     returnedSections.some(
@@ -556,26 +1079,7 @@ export function readParsedEntrySections(
     });
   }
 
-  const tokenBudget: TokenBudget = {
-    requested: requestedTokens,
-    applied_cap: appliedCap,
-    estimated_returned: estimatedReturned,
-    truncated,
-  };
-
-  const pagination: PaginationInfo = {
-    has_more: hasMore,
-    next_cursor: nextCursor,
-    window_mode: windowMode,
-  };
-
-  const citations = includeCitations
-    ? collectReferencedCitations(page, returnedSections)
-    : [];
-
-  const changeHistory = includeChangeHistory ? page.change_history : [];
-
-  const data: ReadEntrySectionsData = {
+  const buildData = (currentResponseBytes: number): ReadEntrySectionsData => ({
     entry_id: page.entry_id,
     source_site: page.source_site,
     language: page.language,
@@ -588,13 +1092,187 @@ export function readParsedEntrySections(
     revision_timestamp: page.revision_timestamp,
     game_version: page.game_version,
     cross_lang_titles: page.cross_lang_titles,
-    token_budget: tokenBudget,
-    pagination,
+    token_budget: {
+      requested: requestedTokens,
+      applied_cap: appliedCap,
+      estimated_returned: estimatedReturned,
+      truncated,
+    },
+    pagination: {
+      has_more: hasMore,
+      next_cursor: nextCursor,
+      window_mode: windowMode,
+    },
     sections: returnedSections,
     citations,
     change_history: changeHistory,
+    response_bytes: currentResponseBytes,
+    ...(keywordMatchInfo ? { keyword_match_info: keywordMatchInfo } : {}),
+    ...(shortEntryHint ? { short_entry_hint: shortEntryHint } : {}),
     cache_info: cacheInfo,
-  };
+  });
 
+  // Final full-payload byte guard (covers citations, internal_links if enabled, change_history & metadata)
+  let trimmedMetadataOnly = false;
+  let data = buildData(0);
+  if (estimateDataBytesWithEnvelopeReserve(data, maxBytes) > maxBytes) {
+    const hadBodyTruncationBeforeGuard = truncated;
+    truncated = true;
+    truncatedByBytes = true;
+
+    // 1. Trim trailing citations first (keeps section body intact where possible)
+    while (
+      citations.length > 0 &&
+      estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) > maxBytes
+    ) {
+      citations = citations.slice(0, citations.length - 1);
+    }
+
+    // 1b. Trim trailing change_history entries before dropping or emptying sections
+    while (
+      changeHistory.length > 0 &&
+      estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) > maxBytes
+    ) {
+      changeHistory = changeHistory.slice(0, changeHistory.length - 1);
+    }
+
+    // 2. If internal_links were explicitly requested and still over budget, trim trailing links
+    if (
+      includeInternalLinks &&
+      estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) > maxBytes
+    ) {
+      for (let idx = returnedSections.length - 1; idx >= 0; idx--) {
+        const sec = returnedSections[idx];
+        if (!sec || sec.internal_links.length === 0) {
+          continue;
+        }
+        sec.internal_links = [];
+        if (estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) <= maxBytes) {
+          break;
+        }
+      }
+    }
+
+    if (
+      !hadBodyTruncationBeforeGuard &&
+      estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) <= maxBytes
+    ) {
+      trimmedMetadataOnly = true;
+    }
+
+    // 3. If still over budget, drop trailing sections (keeping at least 1 section)
+    // and update `has_more` / `next_cursor` so dropped sections are never silently lost.
+    let earliestDroppedCursor: { si: number; bo: number } | null = null;
+    while (
+      returnedSections.length > 1 &&
+      estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) > maxBytes
+    ) {
+      const removed = returnedSections.pop();
+      const droppedPos = returnedSectionCursors.pop();
+      if (droppedPos) {
+        earliestDroppedCursor = droppedPos;
+      }
+      if (removed) {
+        estimatedReturned = Math.max(0, estimatedReturned - removed.estimated_tokens);
+      }
+    }
+
+    if (earliestDroppedCursor) {
+      hasMore = true;
+      nextCursor = encodeCursor({
+        v: 1,
+        e: page.entry_id,
+        r: page.revision_id,
+        m: windowMode,
+        ...(requestedSectionIdsForCursor
+          ? { s: requestedSectionIdsForCursor }
+          : {}),
+        ...(effectiveKeyword ? { k: effectiveKeyword } : {}),
+        si: earliestDroppedCursor.si,
+        bo: earliestDroppedCursor.bo,
+      });
+    }
+
+    // 4. If single remaining section still exceeds maxBytes, drop trailing blocks first
+    // (preserving an exact block-level next_cursor) before slicing block 0 in place.
+    if (
+      returnedSections.length === 1 &&
+      estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) > maxBytes
+    ) {
+      const only = returnedSections[0]!;
+      const onlyMeta = returnedSectionCursors[0];
+      if (
+        windowMode !== 'keyword_window' &&
+        onlyMeta?.blocks &&
+        onlyMeta.blocks.length > 1
+      ) {
+        const keptBlocks = [...onlyMeta.blocks];
+        while (
+          keptBlocks.length > 1 &&
+          estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) > maxBytes
+        ) {
+          keptBlocks.pop();
+          only.content = keptBlocks.join('\n\n');
+          only.estimated_tokens = estimateTokens(only.content);
+          only.truncated = true;
+          estimatedReturned = only.estimated_tokens;
+        }
+        if (keptBlocks.length < onlyMeta.blocks.length) {
+          hasMore = true;
+          nextCursor = encodeCursor({
+            v: 1,
+            e: page.entry_id,
+            r: page.revision_id,
+            m: windowMode,
+            ...(requestedSectionIdsForCursor
+              ? { s: requestedSectionIdsForCursor }
+              : {}),
+            si: onlyMeta.si,
+            bo: onlyMeta.bo + keptBlocks.length,
+          });
+        }
+      }
+
+      if (estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) > maxBytes) {
+        const excess =
+          estimateDataBytesWithEnvelopeReserve(buildData(0), maxBytes) - maxBytes;
+        const currentContentBytes = Buffer.byteLength(
+          JSON.stringify(only.content),
+          'utf8',
+        );
+        const targetContentBytes = Math.max(0, currentContentBytes - excess - 64);
+        only.content = sliceTextToByteBudget(only.content, targetContentBytes);
+        only.estimated_tokens = estimateTokens(only.content);
+        only.truncated = true;
+        estimatedReturned = only.estimated_tokens;
+      }
+    }
+
+    if (keywordMatchInfo) {
+      keywordMatchInfo = {
+        ...keywordMatchInfo,
+        windows_returned: returnedSections.length,
+        truncated: true,
+      };
+    }
+  }
+
+  if (truncated) {
+    const budgetLabel = truncatedByBytes
+      ? `${maxBytes}-byte / ${appliedCap}-token`
+      : `${appliedCap}-token`;
+    warnings.push({
+      code: 'CONTENT_TRUNCATED_BY_BUDGET',
+      source: page.source_site,
+      message: hasMore
+        ? `Returned payload reached the ${budgetLabel} budget and was truncated. Pass pagination.next_cursor to read the next window.`
+        : trimmedMetadataOnly
+          ? `Section text is complete; trailing citations/metadata were trimmed to stay within the ${maxBytes}-byte budget (set include_citations=false to preserve more budget).`
+          : `Single section or keyword window exceeded the ${budgetLabel} budget and was truncated in place. Narrow with a more specific keyword, or retry with include_citations=false and higher max_bytes (up to ${HARD_MAX_BYTES_CAP}).`,
+    });
+  }
+
+  data = buildData(0);
+  data.response_bytes = Buffer.byteLength(JSON.stringify(data), 'utf8');
   return { data, warnings };
 }
