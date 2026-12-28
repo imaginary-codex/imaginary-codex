@@ -1,6 +1,10 @@
 import { ProxyAgent, fetch as undiciFetch } from 'undici';
 import { z } from 'zod';
 import { systemEvalClock, type EvalClock } from '../process-utils.js';
+import {
+  DEFAULT_DECISION2_ENDPOINT,
+  DEFAULT_DECISION2_TPM_CAP,
+} from '../provider-policy.js';
 import type { EvalJudgeConfig, L2RubricResult } from '../types.js';
 import type {
   DecisionJudgeAdapter,
@@ -127,6 +131,8 @@ export function createJudgeDispatcher(proxyUrl?: string): unknown {
 
 export class GeminiDecision2Adapter implements DecisionJudgeAdapter {
   public readonly engine = 'gemini-decision-2' as const;
+  private readonly endpoint: string;
+  private readonly maxInputTokensPerMin: number;
   private readonly config: EvalJudgeConfig['l2_decision2'];
   private readonly apiKey: string;
   private readonly limiter: SlidingWindowTpmLimiter;
@@ -144,10 +150,13 @@ export class GeminiDecision2Adapter implements DecisionJudgeAdapter {
     timeoutMs?: number;
   }) {
     this.config = params.config;
+    this.endpoint = params.config.endpoint ?? DEFAULT_DECISION2_ENDPOINT;
+    this.maxInputTokensPerMin =
+      params.config.max_input_tokens_per_min ?? DEFAULT_DECISION2_TPM_CAP;
     this.apiKey = params.apiKey;
     this.clock = params.clock ?? systemEvalClock;
     this.limiter = new SlidingWindowTpmLimiter(
-      params.config.max_input_tokens_per_min,
+      this.maxInputTokensPerMin,
       this.clock,
     );
     this.dispatcher = createJudgeDispatcher(params.proxyUrl);
@@ -199,7 +208,7 @@ export class GeminiDecision2Adapter implements DecisionJudgeAdapter {
         scores: {},
         escalate_to_l3: true,
         escalation_reasons: [
-          `INPUT_EXCEEDS_TPM_CAP (${estimatedTokens} > ${this.config.max_input_tokens_per_min})`,
+          `INPUT_EXCEEDS_TPM_CAP (${estimatedTokens} > ${this.maxInputTokensPerMin})`,
         ],
       };
     }
@@ -222,7 +231,7 @@ export class GeminiDecision2Adapter implements DecisionJudgeAdapter {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.timeoutMs);
       try {
-        res = await this.fetchImpl(this.config.endpoint, {
+        res = await this.fetchImpl(this.endpoint, {
           method: 'POST',
           headers: {
             'x-goog-api-key': this.apiKey,
@@ -274,7 +283,7 @@ export class GeminiDecision2Adapter implements DecisionJudgeAdapter {
             (attempt >= 1 &&
               lowerBody.includes('token') &&
               (lowerBody.includes('exceed') || lowerBody.includes('limit')) &&
-              estimatedTokens > this.config.max_input_tokens_per_min * 0.75))
+              estimatedTokens > this.maxInputTokensPerMin * 0.75))
         ) {
           if (reservation.record) reservation.record.tokens = 0;
           return {

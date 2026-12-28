@@ -24,7 +24,11 @@ export interface AdapterPrepareContext {
   mcpServerEnv: Record<string, string>;
   unsetEnvKeys: string[];
   resolvedApiKey: string;
+  resolvedApiKeyEnv?: string;
   resolvedBaseUrl?: string;
+  endpointProtocol?: 'openai' | 'anthropic';
+  useProxy?: boolean;
+  resolvedProxyUrl?: string;
   secrets: readonly string[];
   evalEnv: Record<string, string>;
 }

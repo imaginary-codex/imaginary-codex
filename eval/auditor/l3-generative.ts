@@ -1,8 +1,12 @@
 import { fetch as undiciFetch } from 'undici';
 import { z } from 'zod';
+import { extractSecretsFromEnv } from '../config-loader.js';
+import type { EvalClock } from '../process-utils.js';
+import type { ProviderPacer } from '../provider-policy.js';
 import type {
   BenchmarkCase,
   EvalJudgeConfig,
+  EvalProviderConfig,
   EvalSlotConfig,
   L1Report,
   L2CaseSummary,
@@ -10,6 +14,7 @@ import type {
   NormalizedTraceEntry,
   TurnRecord,
 } from '../types.js';
+import { DshJudgeTransport, type HeadlessJudgeTransport } from './dsh-judge-transport.js';
 import { createJudgeDispatcher, type FetchLike } from './l2-decision2.js';
 import {
   callGenerativeLlm,
@@ -66,6 +71,7 @@ export interface RunL3JudgeParams {
   benchmarkCase: BenchmarkCase;
   slot: EvalSlotConfig;
   judgeConfig: EvalJudgeConfig;
+  providers?: Record<string, EvalProviderConfig>;
   env: Record<string, string>;
   turns: TurnRecord[];
   traces: NormalizedTraceEntry[];
@@ -73,6 +79,9 @@ export interface RunL3JudgeParams {
   l2?: L2CaseSummary;
   triggeredBy: string[];
   proxyUrl?: string;
+  headlessTransport?: HeadlessJudgeTransport;
+  pacer?: ProviderPacer;
+  clock?: EvalClock;
   fetchImpl?: FetchLike;
 }
 
@@ -83,6 +92,7 @@ export async function runL3GenerativeJudge(
     benchmarkCase,
     slot,
     judgeConfig,
+    providers,
     env,
     turns,
     traces,
@@ -90,15 +100,22 @@ export async function runL3GenerativeJudge(
     l2,
     triggeredBy,
     proxyUrl,
+    pacer,
+    clock,
   } = params;
 
-  const target = resolveL3TargetForSlot(slot, judgeConfig);
+  const target = resolveL3TargetForSlot(slot, judgeConfig, providers, env);
   const apiKey = env[target.apiKeyEnv];
   if (!apiKey) {
     throw new L3ParseError(
       `Missing L3 judge API key env "${target.apiKeyEnv}" for model "${target.model}".`,
     );
   }
+
+  const effectiveProxyUrl =
+    target.useProxy === true
+      ? (target.proxyUrl ?? proxyUrl)
+      : undefined;
 
   const fetchImpl: FetchLike =
     params.fetchImpl ??
@@ -117,7 +134,28 @@ export async function runL3GenerativeJudge(
       };
     });
 
-  const dispatcher = createJudgeDispatcher(proxyUrl);
+  let ownedTransport: DshJudgeTransport | null = null;
+  const headlessTransport =
+    params.headlessTransport ??
+    (target.protocol === 'dsh-cli'
+      ? (ownedTransport = new DshJudgeTransport({
+          clock,
+          baseEnv: { ...process.env, ...env },
+        }))
+      : undefined);
+
+  const dispatcher =
+    target.protocol !== 'dsh-cli' && target.useProxy === true
+      ? createJudgeDispatcher(effectiveProxyUrl)
+      : undefined;
+  const secrets = Array.from(
+    new Set([
+      ...extractSecretsFromEnv(env),
+      apiKey,
+      ...(effectiveProxyUrl ? [effectiveProxyUrl] : []),
+    ]),
+  );
+  const judgeRole = target.isSecondary ? 'l3_secondary' : 'l3_primary';
   try {
     const l2Skipped = !l2 || l2.any_skipped;
 
@@ -187,12 +225,22 @@ export async function runL3GenerativeJudge(
     ].join('\n');
 
     const rawFirst = await callGenerativeLlm({
+      role: judgeRole,
       protocol: target.protocol,
       baseUrl: target.baseUrl,
       model: target.model,
       apiKey,
       systemPrompt,
       userPrompt,
+      billingMode: target.billingMode,
+      useProxy: target.useProxy,
+      proxyUrl: effectiveProxyUrl,
+      rateLimitBackoffSec: target.pacing?.rate_limit_backoff_sec,
+      secrets,
+      headlessTransport,
+      pacer,
+      providerId: target.providerId,
+      pacing: target.pacing,
       dispatcher,
       fetchImpl,
     });
@@ -251,6 +299,7 @@ export async function runL3GenerativeJudge(
     ].join('\n\n');
 
     const rawRepair = await callGenerativeLlm({
+      role: judgeRole,
       protocol: target.protocol,
       baseUrl: target.baseUrl,
       model: target.model,
@@ -258,6 +307,15 @@ export async function runL3GenerativeJudge(
       systemPrompt:
         'You are a strict JSON schema repair formatter. Output ONLY one valid JSON object matching the exact allowed enum values in the user prompt.',
       userPrompt: repairPrompt,
+      billingMode: target.billingMode,
+      useProxy: target.useProxy,
+      proxyUrl: effectiveProxyUrl,
+      rateLimitBackoffSec: target.pacing?.rate_limit_backoff_sec,
+      secrets,
+      headlessTransport,
+      pacer,
+      providerId: target.providerId,
+      pacing: target.pacing,
       dispatcher,
       fetchImpl,
     });
@@ -277,6 +335,7 @@ export async function runL3GenerativeJudge(
       summary: secondAttempt.data.summary,
     };
   } finally {
+    await ownedTransport?.close();
     if (
       dispatcher &&
       typeof (dispatcher as { close?: () => Promise<void> }).close === 'function'

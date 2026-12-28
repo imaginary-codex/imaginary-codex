@@ -6,6 +6,8 @@ import {
   discoverClaudeBinary,
   parseClaudeStreamJson,
 } from '../eval/adapters/claude-code.js';
+import { resolveEffectiveDshProviderName } from '../eval/adapters/dsh.js';
+import { waitForActiveOffpeakWindows } from '../eval/provider-policy.js';
 import type {
   AdapterPrepareContext,
   HarnessAdapter,
@@ -1000,5 +1002,376 @@ describe('eval/adapters/claude-code helpers', () => {
       [1, 1],
       [2, 2],
     ]);
+  });
+
+  it('enforces source-level offpeak_window, warm-live payg zero-wait, cold-live Math.max pacing, and cross-phase pacer handoff', async () => {
+    const fixture = makeFakeRepoFixture({ staleDist: false });
+    const dataDir = makeTempDir('eval-source-gov-');
+    const subKey = ['sk-sp-', 'short'].join('');
+    writeEnvLocal(dataDir, {
+      TEST_SUB_KEY: subKey,
+      TEST_PAYG_KEY: 'fake-payg-key-123456',
+      TEST_GEMINI_KEY: 'fake-gemini-key-123456',
+    });
+
+    const seedDir = makeTempDir('eval-seed-payg-');
+    const seedPages = path.join(seedDir, 'pages');
+    fs.mkdirSync(seedPages, { recursive: true });
+    fs.writeFileSync(
+      path.join(seedPages, 'item.json'),
+      JSON.stringify({
+        version: 2,
+        schemaVersion: 'v2',
+        namespace: 'pages',
+        key: 'bwiki:c1',
+        createdAt: Date.now() - 5000,
+        lastAccessedAt: Date.now() - 5000,
+        expiresAt: Date.now() + 3600_000,
+        ttlSeconds: 3600,
+        value: { ok: true },
+      }),
+      'utf8',
+    );
+
+    const subHost = ['token-plan.', 'cn-beijing.maas.', 'aliyuncs.com'].join('');
+    const matrix: EvalMatrixConfig = {
+      schema_version: '1.0',
+      providers: {
+        'sub-src': {
+          billing_mode: 'subscription',
+          provider_trust: 'direct_official',
+          api_key_env: 'TEST_SUB_KEY',
+          endpoints: {
+            openai: ['https://', subHost, '/compatible-mode/v1'].join(''),
+            anthropic: ['https://', subHost, '/apps/anthropic'].join(''),
+          },
+          headless_judge_harness: 'dsh-cli',
+          pacing: {
+            min_interval_sec: 15,
+            jitter_sec: 10,
+            rate_limit_backoff_sec: [30, 60],
+          },
+          offpeak_window: {
+            start: '22:00',
+            end: '08:00',
+            weekend_all_day: true,
+          },
+        },
+        'payg-src': {
+          billing_mode: 'pay_as_you_go',
+          provider_trust: 'direct_official',
+          api_key_env: 'TEST_PAYG_KEY',
+          endpoints: {
+            openai: 'https://api.deepseek.com/v1',
+            anthropic: 'https://api.deepseek.com/anthropic',
+          },
+        },
+      },
+      schedule: {
+        between_cases_delay_sec: 20,
+        warm_between_cases_delay_sec: 0,
+        cooldown_buffer_sec: 15,
+        max_consecutive_cooldown_cases: 2,
+        turn_timeout_sec: 60,
+      },
+      judge: {
+        l2_decision2: {
+          endpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions',
+          model: 'gemini-decision-2',
+          api_key_env: 'TEST_GEMINI_KEY',
+          escalation_prob_threshold: 0.35,
+          min_score_threshold: 3.5,
+        },
+        l3_generative: {
+          provider: 'payg-src',
+          model: 'deepseek-reasoner',
+          secondary_provider: 'sub-src',
+          secondary_model: 'qwen4-max',
+        },
+      },
+      slots: [
+        {
+          slot_id: 'payg-warm-slot',
+          provider: 'payg-src',
+          harness_adapter: 'claude-code',
+          model_id: 'qwen4-max',
+          skill_mode: 'pure_mcp',
+          cache_mode: 'warm-live',
+          warm_cache_seed: seedDir,
+        },
+        {
+          slot_id: 'sub-cold-slot',
+          provider: 'sub-src',
+          harness_adapter: 'claude-code',
+          model_id: 'deepseek-v4.1-flash',
+          skill_mode: 'pure_mcp',
+          cache_mode: 'cold-live',
+        },
+      ],
+    };
+
+    const adapter = makeMockAdapter({
+      onRunTurn: async ({ turnIndex, turn }) => ({
+        turn_index: turnIndex,
+        turn_id: turn.turn_id,
+        session_id: 's1',
+        started_at: new Date().toISOString(),
+        ended_at: new Date().toISOString(),
+        duration_ms: 10,
+        prompt: turn.prompt,
+        assistant_answer: 'ok',
+        non_mcp_tool_calls: [],
+        skill_loaded: false,
+        skill_load_evidence: [],
+        exit_code: 0,
+        timed_out: false,
+      }),
+    });
+
+    // Daytime Monday 14:00 local:
+    // 1) Running ONLY payg-warm-slot (no offpeak_window, noAudit -> L3 skipped) MUST succeed with zero sleep!
+    const dayClock = new FakeClock(new Date(2026, 11, 28, 14, 0, 0).getTime());
+    let auditedPacerWait = -1;
+    const paygOnlyRes = await runEvalMatrix({
+      matrix: {
+        ...matrix,
+        judge: {
+          ...matrix.judge,
+          l3_generative: {
+            provider: 'payg-src',
+            model: 'deepseek-reasoner',
+          },
+        },
+      },
+      cases: makeSampleCases().slice(0, 2),
+      adapters: new Map([['claude-code', adapter]]),
+      repoRoot: fixture.repoRoot,
+      distEntryPath: fixture.distEntryPath,
+      srcDirPath: fixture.srcDirPath,
+      dataDir,
+      runId: 'run-day-payg-only',
+      slotIds: ['payg-warm-slot'],
+      warmFromPrevSlot: seedDir,
+      clock: dayClock,
+      rng: () => 0.5,
+      gitShaOverride: 'sha444',
+      gitDirtyOverride: false,
+      onAuditRun: async ({ pacer }) => {
+        auditedPacerWait = pacer.computeRemainingWaitMs('payg-src', undefined);
+      },
+    });
+    expect(paygOnlyRes.exitCode).toBe(0);
+    expect(dayClock.sleeps).toEqual([]);
+    expect(auditedPacerWait).toBe(0);
+
+    // 2) Running sub-cold-slot during daytime MUST be blocked by sub-src offpeak_window
+    await expect(
+      runEvalMatrix({
+        matrix,
+        cases: makeSampleCases().slice(0, 1),
+        adapters: new Map([['claude-code', adapter]]),
+        repoRoot: fixture.repoRoot,
+        distEntryPath: fixture.distEntryPath,
+        srcDirPath: fixture.srcDirPath,
+        dataDir,
+        runId: 'run-day-sub-blocked',
+        slotIds: ['sub-cold-slot'],
+        clock: dayClock,
+        gitShaOverride: 'sha444',
+        gitDirtyOverride: false,
+      }),
+    ).rejects.toThrow(/Blocked by offpeak_window policy.*provider:sub-src/);
+
+    // 3) Running sub-cold-slot at night: cold-live Wiki=20s vs sub-src pacing=15+0.5*20=25s -> Math.max=25s
+    const nightClock = new FakeClock(new Date(2026, 11, 28, 23, 0, 0).getTime());
+    const nightMatrix: EvalMatrixConfig = {
+      ...matrix,
+      providers: {
+        ...matrix.providers!,
+        'sub-src': {
+          ...matrix.providers!['sub-src']!,
+          pacing: { min_interval_sec: 15, jitter_sec: 20 },
+        },
+      },
+    };
+    let handoffWaitMs = 0;
+    const nightRes = await runEvalMatrix({
+      matrix: nightMatrix,
+      cases: makeSampleCases().slice(0, 2),
+      adapters: new Map([['claude-code', adapter]]),
+      repoRoot: fixture.repoRoot,
+      distEntryPath: fixture.distEntryPath,
+      srcDirPath: fixture.srcDirPath,
+      dataDir,
+      runId: 'run-night-sub-max-wait',
+      slotIds: ['sub-cold-slot'],
+      clock: nightClock,
+      rng: () => 0.5,
+      gitShaOverride: 'sha444',
+      gitDirtyOverride: false,
+      onAuditRun: async ({ pacer }) => {
+        handoffWaitMs = pacer.computeRemainingWaitMs(
+          'sub-src',
+          nightMatrix.providers!['sub-src']!.pacing,
+        );
+      },
+    });
+    expect(nightRes.exitCode).toBe(0);
+    // Case 1 -> Case 2 slept max(20s wiki, 25s provider) = 25s
+    expect(nightClock.sleeps).toEqual([25_000]);
+    // Immediately after Case 2 finishes, shared pacer still enforces 25s before next sub-src judge call
+    expect(handoffWaitMs).toBe(25_000);
+  });
+
+  it('keeps ProviderPacer spacing across MISSING_WARM_SEED skip, prevents disjoint offpeak deadlock, and isolates DSH provider name', async () => {
+    // 1. P0-2: DSH effective provider name guard
+    expect(
+      resolveEffectiveDshProviderName(
+        { slot_id: 'dsh-x', provider: 'sub-src' },
+        'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      ),
+    ).toBe('sub-src');
+    expect(
+      resolveEffectiveDshProviderName(
+        { slot_id: 'dsh-ds' },
+        'https://api.deepseek.com/v1',
+      ),
+    ).toBe('deepseek-official');
+    expect(() =>
+      resolveEffectiveDshProviderName(
+        { slot_id: 'dsh-bad', provider_name: 'deepseek-official' },
+        'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      ),
+    ).toThrow(/non-DeepSeek base_url/);
+
+    // 2. P1-2: Disjoint windows with waitForWindow fail fast instead of looping forever
+    const disjointClock = new FakeClock(new Date(2026, 11, 28, 10, 0, 0).getTime());
+    await expect(
+      waitForActiveOffpeakWindows({
+        windows: [
+          { source: 'a', window: { start: '01:00', end: '05:00' } },
+          { source: 'b', window: { start: '13:00', end: '17:00' } },
+        ],
+        clock: disjointClock,
+        waitForWindow: true,
+        maxIterations: 4,
+      }),
+    ).rejects.toThrow(/Unable to find an overlapping offpeak_window/);
+
+    // 3. P1-1: sub-1 -> payg-warm (MISSING_WARM_SEED) -> sub-2 STILL waits 20s before sub-2 turn 1
+    const fixture = makeFakeRepoFixture({ staleDist: false });
+    const dataDir = makeTempDir('eval-pacer-skip-');
+    writeEnvLocal(dataDir, {
+      TEST_SUB_KEY: ['sk-sp-', 'short'].join(''),
+      TEST_PAYG_KEY: 'fake-payg-key-123456',
+    });
+    const emptySeed = makeTempDir('eval-empty-pacer-seed-');
+    const clock = new FakeClock(new Date(2026, 11, 28, 23, 0, 0).getTime());
+    const callTimes: Array<{ slot: string; ts: number }> = [];
+    const adapter = makeMockAdapter({
+      onRunTurn: async ({ ctx, turnIndex, turn }) => {
+        callTimes.push({ slot: ctx.slot.slot_id, ts: clock.now() });
+        return {
+          turn_index: turnIndex,
+          turn_id: turn.turn_id,
+          session_id: 's1',
+          started_at: new Date(clock.now()).toISOString(),
+          ended_at: new Date(clock.now()).toISOString(),
+          duration_ms: 10,
+          prompt: turn.prompt,
+          assistant_answer: 'ok',
+          non_mcp_tool_calls: [],
+          skill_loaded: false,
+          skill_load_evidence: [],
+          exit_code: 0,
+          timed_out: false,
+        };
+      },
+    });
+    const matrix: EvalMatrixConfig = {
+      schema_version: '1.0',
+      providers: {
+        'sub-src': {
+          billing_mode: 'subscription',
+          provider_trust: 'direct_official',
+          api_key_env: 'TEST_SUB_KEY',
+          endpoints: { anthropic: 'https://api.anthropic.com' },
+          pacing: { min_interval_sec: 20, jitter_sec: 0 },
+        },
+        'payg-src': {
+          billing_mode: 'pay_as_you_go',
+          provider_trust: 'direct_official',
+          api_key_env: 'TEST_PAYG_KEY',
+          endpoints: { anthropic: 'https://api.deepseek.com/anthropic' },
+        },
+      },
+      schedule: {
+        between_cases_delay_sec: 0,
+        warm_between_cases_delay_sec: 0,
+        cooldown_buffer_sec: 15,
+        max_consecutive_cooldown_cases: 2,
+        turn_timeout_sec: 60,
+      },
+      judge: {
+        l2_decision2: {
+          endpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions',
+          model: 'gemini-decision-2',
+          api_key_env: 'TEST_GEMINI_KEY',
+          escalation_prob_threshold: 0.35,
+          min_score_threshold: 3.5,
+        },
+        l3_generative: {
+          provider: 'payg-src',
+          model: 'deepseek-reasoner',
+        },
+      },
+      slots: [
+        {
+          slot_id: 'sub-1',
+          provider: 'sub-src',
+          harness_adapter: 'claude-code',
+          model_id: 'qwen4-max',
+          skill_mode: 'pure_mcp',
+          cache_mode: 'cold-live',
+          case_filter: { case_ids: ['C1_basic'] },
+        },
+        {
+          slot_id: 'payg-missing',
+          provider: 'payg-src',
+          harness_adapter: 'claude-code',
+          model_id: 'deepseek-flash',
+          skill_mode: 'pure_mcp',
+          cache_mode: 'warm-live',
+          warm_cache_seed: emptySeed,
+          case_filter: { case_ids: ['C1_basic'] },
+        },
+        {
+          slot_id: 'sub-2',
+          provider: 'sub-src',
+          harness_adapter: 'claude-code',
+          model_id: 'qwen4-max',
+          skill_mode: 'pure_mcp',
+          cache_mode: 'cold-live',
+          case_filter: { case_ids: ['C2_second'] },
+        },
+      ],
+    };
+    const res = await runEvalMatrix({
+      matrix,
+      cases: makeSampleCases().slice(0, 2),
+      adapters: new Map([['claude-code', adapter]]),
+      repoRoot: fixture.repoRoot,
+      distEntryPath: fixture.distEntryPath,
+      srcDirPath: fixture.srcDirPath,
+      dataDir,
+      runId: 'run-pacer-skip',
+      noAudit: true,
+      clock,
+      gitShaOverride: 'sha555',
+      gitDirtyOverride: false,
+    });
+    expect(res.missingWarmSeedKeys).toEqual(['payg-missing::C1_basic']);
+    expect(callTimes).toHaveLength(2);
+    expect(callTimes[1]!.ts - callTimes[0]!.ts).toBe(20_000);
   });
 });

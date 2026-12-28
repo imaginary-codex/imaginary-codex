@@ -1,7 +1,18 @@
 import { fetch as undiciFetch } from 'undici';
 import { z } from 'zod';
 import { systemEvalClock, type EvalClock } from '../process-utils.js';
-import type { EvalJudgeConfig, L2RubricResult } from '../types.js';
+import {
+  assertDirectHttpJudgeAllowed,
+  type ProviderPacer,
+} from '../provider-policy.js';
+import type {
+  ApiBillingMode,
+  EvalJudgeConfig,
+  EvalJudgeProtocol,
+  EvalProviderPacingConfig,
+  L2RubricResult,
+} from '../types.js';
+import type { HeadlessJudgeTransport } from './dsh-judge-transport.js';
 import {
   createJudgeDispatcher,
   type FetchLike,
@@ -37,27 +48,62 @@ export function isReasoningModelName(modelId: string): boolean {
 }
 
 export async function callGenerativeLlm(params: {
-  protocol: 'openai' | 'anthropic';
+  role?: string;
+  protocol: EvalJudgeProtocol;
   baseUrl: string;
   model: string;
   apiKey: string;
   systemPrompt: string;
   userPrompt: string;
+  billingMode?: ApiBillingMode;
+  useProxy?: boolean;
+  proxyUrl?: string;
+  rateLimitBackoffSec?: number[];
+  secrets?: string[];
+  headlessTransport?: HeadlessJudgeTransport;
+  pacer?: ProviderPacer;
+  providerId?: string;
+  pacing?: EvalProviderPacingConfig;
   dispatcher?: unknown;
   fetchImpl: FetchLike;
   timeoutMs?: number;
 }): Promise<string> {
   const {
+    role = 'generative-judge',
     protocol,
     baseUrl,
     model,
     apiKey,
     systemPrompt,
     userPrompt,
+    billingMode,
+    useProxy,
+    proxyUrl,
+    rateLimitBackoffSec,
+    secrets,
+    headlessTransport,
+    pacer,
+    providerId,
+    pacing,
     dispatcher,
     fetchImpl,
     timeoutMs = 120_000,
   } = params;
+
+  if (protocol !== 'dsh-cli') {
+    assertDirectHttpJudgeAllowed({
+      role,
+      protocol,
+      billingMode,
+      providerId,
+      baseUrl,
+      apiKey,
+    });
+  }
+
+  if (pacer && providerId) {
+    await pacer.waitBeforeCall(providerId, pacing);
+  }
 
   const trimmedBase = baseUrl.replace(/\/+$/, '');
   const reasoning = isReasoningModelName(model);
@@ -65,6 +111,26 @@ export async function callGenerativeLlm(params: {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
+    if (protocol === 'dsh-cli') {
+      if (!headlessTransport) {
+        throw new Error(
+          `Judge "${role}" requires headless transport "dsh-cli" for provider "${providerId ?? 'unknown'}", but none was provided.`,
+        );
+      }
+      return await headlessTransport.invoke({
+        baseUrl,
+        model,
+        apiKey,
+        systemPrompt,
+        userPrompt,
+        useProxy: useProxy === true,
+        proxyUrl,
+        timeoutMs,
+        rateLimitBackoffSec,
+        secrets,
+      });
+    }
+
     if (protocol === 'anthropic') {
       const endpoint = trimmedBase.endsWith('/v1/messages')
         ? trimmedBase
@@ -147,12 +213,25 @@ export async function callGenerativeLlm(params: {
     return parsed.choices?.[0]?.message?.content ?? '';
   } finally {
     clearTimeout(timer);
+    if (pacer && providerId) {
+      pacer.markCallFinished(providerId);
+    }
   }
 }
 
 export class GenerativeL2FallbackAdapter implements DecisionJudgeAdapter {
   public readonly engine = 'generative-fallback' as const;
   private readonly fallbackConfig: NonNullable<EvalJudgeConfig['l2_fallback']>;
+  private readonly resolvedProtocol: EvalJudgeProtocol;
+  private readonly resolvedBaseUrl: string;
+  private readonly providerId?: string;
+  private readonly billingMode?: ApiBillingMode;
+  private readonly useProxy: boolean;
+  private readonly proxyUrl?: string;
+  private readonly pacing?: EvalProviderPacingConfig;
+  private readonly pacer?: ProviderPacer;
+  private readonly headlessTransport?: HeadlessJudgeTransport;
+  private readonly secrets?: string[];
   private readonly thresholds: Pick<
     EvalJudgeConfig['l2_decision2'],
     'escalation_prob_threshold' | 'min_score_threshold'
@@ -169,14 +248,38 @@ export class GenerativeL2FallbackAdapter implements DecisionJudgeAdapter {
       'escalation_prob_threshold' | 'min_score_threshold'
     >;
     apiKey: string;
+    resolvedProtocol?: EvalJudgeProtocol;
+    resolvedBaseUrl?: string;
+    providerId?: string;
+    billingMode?: ApiBillingMode;
+    useProxy?: boolean;
     proxyUrl?: string;
+    pacing?: EvalProviderPacingConfig;
+    pacer?: ProviderPacer;
+    headlessTransport?: HeadlessJudgeTransport;
+    secrets?: string[];
     clock?: EvalClock;
     fetchImpl?: FetchLike;
   }) {
     this.fallbackConfig = params.fallbackConfig;
+    this.resolvedProtocol =
+      params.resolvedProtocol ?? params.fallbackConfig.protocol ?? 'openai';
+    this.resolvedBaseUrl =
+      params.resolvedBaseUrl ?? params.fallbackConfig.base_url ?? '';
+    this.providerId = params.providerId;
+    this.billingMode = params.billingMode;
+    this.useProxy = params.useProxy ?? Boolean(params.proxyUrl);
+    this.proxyUrl = this.useProxy ? params.proxyUrl : undefined;
+    this.pacing = params.pacing;
+    this.pacer = params.pacer;
+    this.headlessTransport = params.headlessTransport;
+    this.secrets = params.secrets;
     this.thresholds = params.thresholds;
     this.apiKey = params.apiKey;
-    this.dispatcher = createJudgeDispatcher(params.proxyUrl);
+    this.dispatcher =
+      this.resolvedProtocol !== 'dsh-cli' && this.useProxy
+        ? createJudgeDispatcher(params.proxyUrl)
+        : undefined;
     this.clock = params.clock ?? systemEvalClock;
     this.fetchImpl =
       params.fetchImpl ??
@@ -246,12 +349,22 @@ export class GenerativeL2FallbackAdapter implements DecisionJudgeAdapter {
     ].join('\n');
 
     const rawText = await callGenerativeLlm({
-      protocol: this.fallbackConfig.protocol,
-      baseUrl: this.fallbackConfig.base_url,
+      role: 'l2_fallback',
+      protocol: this.resolvedProtocol,
+      baseUrl: this.resolvedBaseUrl,
       model: this.fallbackConfig.model,
       apiKey: this.apiKey,
       systemPrompt,
       userPrompt,
+      billingMode: this.billingMode,
+      useProxy: this.useProxy,
+      proxyUrl: this.proxyUrl,
+      rateLimitBackoffSec: this.pacing?.rate_limit_backoff_sec,
+      secrets: this.secrets,
+      headlessTransport: this.headlessTransport,
+      pacer: this.pacer,
+      providerId: this.providerId,
+      pacing: this.pacing,
       dispatcher: this.dispatcher,
       fetchImpl: this.fetchImpl,
     });

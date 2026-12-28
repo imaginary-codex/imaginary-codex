@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AdapterPrepareContext, HarnessAdapter } from './adapters/types.js';
+import { DshJudgeTransport } from './auditor/dsh-judge-transport.js';
 import { resolveL3TargetForSlot } from './auditor/l2-types.js';
 import {
   assertOutsideGitWorktree,
@@ -17,6 +18,20 @@ import {
   type ProcessInspection,
 } from './process-utils.js';
 import {
+  assertDirectHttpJudgeAllowed,
+  assertSlotHarnessAllowed,
+  evaluateOffpeakWindow,
+  judgeMatrixUsesDshCli,
+  parseHhMmToMinutes,
+  ProviderPacer,
+  resolveDecision2Policy,
+  resolveJudgeTargetPolicy,
+  resolveSlotProviderPolicy,
+  waitForActiveOffpeakWindows,
+  type OffpeakCheckResult,
+  type ResolvedSlotProviderPolicy,
+} from './provider-policy.js';
+import {
   runContractSentinelForSlots,
   type SentinelAdapterReport,
 } from './sentinel.js';
@@ -25,12 +40,14 @@ import type {
   CacheMode,
   CaseArtifactMeta,
   EvalMatrixConfig,
-  EvalScheduleConfig,
+  EvalOffpeakWindow,
   EvalSlotConfig,
   HarnessAdapterId,
   NormalizedTraceEntry,
   TurnRecord,
 } from './types.js';
+
+export { evaluateOffpeakWindow, parseHhMmToMinutes, type OffpeakCheckResult };
 
 export interface BuildFingerprint {
   git_sha: string;
@@ -57,67 +74,6 @@ export interface RunCheckpoint {
   completed_keys: string[];
   paused_reason?: string;
   updated_at: string;
-}
-
-export interface OffpeakCheckResult {
-  allowed: boolean;
-  msUntilNextWindow: number;
-  reason: string;
-}
-
-export function parseHhMmToMinutes(hhmm: string): number {
-  const [hStr, mStr] = hhmm.split(':');
-  return Number.parseInt(hStr!, 10) * 60 + Number.parseInt(mStr!, 10);
-}
-
-export function evaluateOffpeakWindow(
-  window: EvalScheduleConfig['offpeak_window'],
-  nowDate: Date,
-): OffpeakCheckResult {
-  if (!window) {
-    return { allowed: true, msUntilNextWindow: 0, reason: 'no_window_configured' };
-  }
-
-  const day = nowDate.getDay(); // 0=Sun, 6=Sat
-  const isWeekend = day === 0 || day === 6;
-  if (window.weekend_all_day && isWeekend) {
-    return { allowed: true, msUntilNextWindow: 0, reason: 'weekend_all_day' };
-  }
-
-  const startMin = parseHhMmToMinutes(window.start);
-  const endMin = parseHhMmToMinutes(window.end);
-  const curMin = nowDate.getHours() * 60 + nowDate.getMinutes();
-  const curSecMs = nowDate.getSeconds() * 1000 + nowDate.getMilliseconds();
-
-  let inWindow: boolean;
-  if (startMin === endMin) {
-    inWindow = true;
-  } else if (startMin < endMin) {
-    inWindow = curMin >= startMin && curMin < endMin;
-  } else {
-    // Overnight window, e.g. 22:00 -> 08:00
-    inWindow = curMin >= startMin || curMin < endMin;
-  }
-
-  if (inWindow) {
-    return { allowed: true, msUntilNextWindow: 0, reason: 'inside_offpeak_window' };
-  }
-
-  let deltaMinutes = startMin - curMin;
-  if (deltaMinutes <= 0) {
-    deltaMinutes += 24 * 60;
-  }
-  // If weekend_all_day is enabled and today is Friday (day === 5), Saturday 00:00 also opens the window
-  if (window.weekend_all_day && day === 5) {
-    const minutesUntilSaturday = 24 * 60 - curMin;
-    deltaMinutes = Math.min(deltaMinutes, minutesUntilSaturday);
-  }
-  const msUntilNextWindow = Math.max(1_000, deltaMinutes * 60_000 - curSecMs);
-  return {
-    allowed: false,
-    msUntilNextWindow,
-    reason: `outside_offpeak_window (${window.start}-${window.end})`,
-  };
 }
 
 function getLatestMtimeRecursive(dir: string, ext: string): number | null {
@@ -435,11 +391,13 @@ export interface EvalRunnerOptions {
   waitForWindow?: boolean;
   ignoreOffpeak?: boolean;
   noAudit?: boolean;
+  allowL2Fallback?: boolean;
   keepSandbox?: boolean;
   forceUnlock?: boolean;
   skipContractSentinel?: boolean;
   dryRun?: boolean;
   clock?: EvalClock;
+  rng?: () => number;
   inspectProcessFn?: (pid: number) => Promise<ProcessInspection>;
   distEntryPath?: string;
   srcDirPath?: string;
@@ -449,6 +407,7 @@ export interface EvalRunnerOptions {
     runDir: string;
     matrix: EvalMatrixConfig;
     cases: BenchmarkCase[];
+    pacer: ProviderPacer;
   }) => Promise<void>;
   onLog?: (msg: string) => void;
 }
@@ -501,6 +460,8 @@ export async function runEvalMatrix(
   options: EvalRunnerOptions,
 ): Promise<EvalRunnerResult> {
   const clock = options.clock ?? systemEvalClock;
+  const rng = options.rng ?? Math.random;
+  const pacer = new ProviderPacer({ clock, rng });
   const log = options.onLog ?? ((msg: string) => console.log(msg));
   const dataDir = resolveEvalDataDir(options.dataDir);
   const runId =
@@ -617,52 +578,142 @@ export async function runEvalMatrix(
     seenPriorSlots.add(slot.slot_id);
   }
 
-  // === Pre-flight 3: Credentials, reachable L3 keys & decoupled env ===
+  // === Pre-flight 3: Credentials, source governance guards, reachable judge keys & decoupled env ===
   const { env: evalEnv, secrets } = loadEvalEnv(dataDir);
   const missingEnvVars = new Set<string>();
-  for (const slot of selectedSlots) {
-    if (!evalEnv[slot.api_key_env]) {
-      missingEnvVars.add(slot.api_key_env);
+  const slotPolicies = new Map<string, ResolvedSlotProviderPolicy>();
+  const activeOffpeakWindows: Array<{
+    source: string;
+    window: EvalOffpeakWindow;
+  }> = [];
+  const seenWindowKeys = new Set<string>();
+  const addOffpeakWindow = (
+    source: string,
+    win: EvalOffpeakWindow | undefined,
+  ): void => {
+    if (!win) return;
+    const key = `${win.start}|${win.end}|${Boolean(win.weekend_all_day)}`;
+    if (seenWindowKeys.has(key)) return;
+    seenWindowKeys.add(key);
+    activeOffpeakWindows.push({ source, window: win });
+  };
+
+  const slotsWithCases = selectedSlots.filter(
+    (s) =>
+      filterCasesForSlot(options.cases, s, {
+        caseIds: options.caseIds,
+        canaryOnly: options.canaryOnly,
+      }).length > 0,
+  );
+
+  for (const slot of slotsWithCases) {
+    const slotPolicy = resolveSlotProviderPolicy(slot, options.matrix, evalEnv);
+    assertSlotHarnessAllowed(slot, slotPolicy);
+    slotPolicies.set(slot.slot_id, slotPolicy);
+    addOffpeakWindow(`provider:${slotPolicy.providerId}`, slotPolicy.offpeakWindow);
+
+    if (!evalEnv[slotPolicy.apiKeyEnv]) {
+      missingEnvVars.add(slotPolicy.apiKeyEnv);
     }
     if (slot.base_url_env && !slot.base_url && !evalEnv[slot.base_url_env]) {
       missingEnvVars.add(slot.base_url_env);
+    } else if (
+      slotPolicy.baseUrlEnv &&
+      !slotPolicy.baseUrl &&
+      !evalEnv[slotPolicy.baseUrlEnv]
+    ) {
+      missingEnvVars.add(slotPolicy.baseUrlEnv);
     }
+
     if (!options.noAudit) {
-      const l3Target = resolveL3TargetForSlot(slot, options.matrix.judge);
-      if (!evalEnv[l3Target.apiKeyEnv]) {
+      const l3Target = resolveL3TargetForSlot(
+        slot,
+        options.matrix.judge,
+        options.matrix.providers,
+        evalEnv,
+      );
+      const l3Role = l3Target.isSecondary ? 'l3_secondary' : 'l3_primary';
+      const l3ApiKey = evalEnv[l3Target.apiKeyEnv];
+      assertDirectHttpJudgeAllowed({
+        role: l3Role,
+        protocol: l3Target.protocol,
+        billingMode: l3Target.billingMode,
+        providerId: l3Target.providerId,
+        baseUrl: l3Target.baseUrl,
+        apiKey: l3ApiKey,
+      });
+      if (!l3ApiKey) {
         missingEnvVars.add(l3Target.apiKeyEnv);
+      }
+      const l3ProviderRef = l3Target.isSecondary
+        ? options.matrix.judge.l3_generative.secondary_provider
+        : options.matrix.judge.l3_generative.provider;
+      if (l3ProviderRef && options.matrix.providers?.[l3ProviderRef]?.offpeak_window) {
+        addOffpeakWindow(
+          `judge:${l3Role}:${l3ProviderRef}`,
+          options.matrix.providers[l3ProviderRef]!.offpeak_window,
+        );
       }
     }
   }
+
+  if (!options.noAudit) {
+    const d2Policy = resolveDecision2Policy({
+      judgeConfig: options.matrix.judge,
+      providers: options.matrix.providers,
+      evalEnv,
+    });
+    addOffpeakWindow(`judge:l2_decision2:${d2Policy.providerId}`, d2Policy.offpeakWindow);
+  }
+
+  if (!options.noAudit && options.allowL2Fallback && options.matrix.judge.l2_fallback) {
+    const fb = options.matrix.judge.l2_fallback;
+    const fbPolicy = resolveJudgeTargetPolicy({
+      role: 'l2_fallback',
+      providerRef: fb.provider,
+      protocol: fb.protocol,
+      baseUrl: fb.base_url,
+      apiKeyEnv: fb.api_key_env,
+      useProxy: fb.use_proxy,
+      judgeConfig: options.matrix.judge,
+      providers: options.matrix.providers,
+      evalEnv,
+    });
+    assertDirectHttpJudgeAllowed({
+      role: 'l2_fallback',
+      protocol: fbPolicy.protocol,
+      billingMode: fbPolicy.billingMode,
+      providerId: fbPolicy.providerId,
+      baseUrl: fbPolicy.baseUrl,
+      apiKey: fbPolicy.apiKey,
+    });
+    addOffpeakWindow(`judge:l2_fallback:${fbPolicy.providerId}`, fbPolicy.offpeakWindow);
+  }
+
   if (missingEnvVars.size > 0) {
     throw new Error(
       `Missing required environment variable(s) in OS env or ${path.join(dataDir, '.env.local')}: ${Array.from(missingEnvVars).join(', ')}`,
     );
   }
 
-  // === Pre-flight 4: Off-peak window gate ===
+  // === Pre-flight 4: Source-level off-peak window gate (keep schedule.offpeak_window for legacy/inline slots) ===
+  const hasProvidersRegistry = Boolean(
+    options.matrix.providers &&
+      Object.keys(options.matrix.providers).length > 0,
+  );
+  const hasInlineSlot = slotsWithCases.some((s) => !s.provider);
+  if ((!hasProvidersRegistry || hasInlineSlot) && options.matrix.schedule.offpeak_window) {
+    addOffpeakWindow('schedule', options.matrix.schedule.offpeak_window);
+  }
+
   const ensureOffpeakWindow = async (): Promise<void> => {
-    if (options.ignoreOffpeak || !options.matrix.schedule.offpeak_window) {
-      return;
-    }
-    while (true) {
-      const check = evaluateOffpeakWindow(
-        options.matrix.schedule.offpeak_window,
-        new Date(clock.now()),
-      );
-      if (check.allowed) {
-        return;
-      }
-      if (!options.waitForWindow) {
-        throw new Error(
-          `Blocked by offpeak_window policy (${check.reason}). Re-run during off-peak hours, pass --wait-for-window, or pass --ignore-offpeak.`,
-        );
-      }
-      log(
-        `[schedule] Outside offpeak window (${check.reason}); sleeping ${Math.ceil(check.msUntilNextWindow / 1000)}s until window opens.`,
-      );
-      await clock.sleep(check.msUntilNextWindow);
-    }
+    await waitForActiveOffpeakWindows({
+      windows: activeOffpeakWindows,
+      clock,
+      waitForWindow: options.waitForWindow,
+      ignoreOffpeak: options.ignoreOffpeak,
+      log,
+    });
   };
   await ensureOffpeakWindow();
 
@@ -683,9 +734,10 @@ export async function runEvalMatrix(
 
     if (!options.skipContractSentinel) {
       const sentinel = await runContractSentinelForSlots({
-        slots: selectedSlots,
+        slots: slotsWithCases.length > 0 ? slotsWithCases : selectedSlots,
         adapters: options.adapters,
         dataDir,
+        providers: options.matrix.providers,
         evalEnv,
       });
       sentinelReports = sentinel.reports;
@@ -701,6 +753,33 @@ export async function runEvalMatrix(
         throw new Error(
           `All selected slots were blocked by contract sentinel:\n${blockedSlots.map((b) => `- ${b.slot_id}: ${b.reason}`).join('\n')}`,
         );
+      }
+
+      if (
+        !options.noAudit &&
+        judgeMatrixUsesDshCli({
+          judgeConfig: options.matrix.judge,
+          providers: options.matrix.providers,
+          evalEnv,
+        })
+      ) {
+        const judgeTransport = new DshJudgeTransport({
+          clock,
+          baseEnv: { ...process.env, ...evalEnv },
+        });
+        try {
+          const judgeContract = await judgeTransport.verifyContract();
+          if (!judgeContract.ok) {
+            throw new Error(
+              `[CONTRACT DRIFT] dsh-cli judge transport failed zero-tool contract check: ${judgeContract.checks
+                .filter((c) => !c.ok)
+                .map((c) => `${c.name}: ${c.detail}`)
+                .join('; ')}`,
+            );
+          }
+        } finally {
+          await judgeTransport.close();
+        }
       }
     }
 
@@ -787,6 +866,9 @@ export async function runEvalMatrix(
         throw new Error(`Adapter "${slot.harness_adapter}" not registered.`);
       }
 
+      const slotPolicy =
+        slotPolicies.get(slot.slot_id) ??
+        resolveSlotProviderPolicy(slot, options.matrix, evalEnv);
       const effectiveCacheMode: CacheMode =
         benchmarkCase.cache_mode_override ?? slot.cache_mode;
       const artifactDir = path.join(
@@ -850,7 +932,7 @@ export async function runEvalMatrix(
             model_id: slot.model_id,
             skill_mode: slot.skill_mode,
             cache_mode: effectiveCacheMode,
-            provider_trust: slot.provider_trust,
+            provider_trust: slotPolicy.providerTrust,
             harness_version: harnessVersions[slot.harness_adapter],
             started_at: nowIso,
             ended_at: nowIso,
@@ -892,10 +974,8 @@ export async function runEvalMatrix(
         }
       }
 
-      const resolvedApiKey = evalEnv[slot.api_key_env] ?? '';
-      const resolvedBaseUrl =
-        slot.base_url ??
-        (slot.base_url_env ? evalEnv[slot.base_url_env] : undefined);
+      const resolvedApiKey = evalEnv[slotPolicy.apiKeyEnv] ?? '';
+      const resolvedBaseUrl = slotPolicy.baseUrl;
 
       const prepareCtx: AdapterPrepareContext = {
         runId,
@@ -911,7 +991,11 @@ export async function runEvalMatrix(
         mcpServerEnv,
         unsetEnvKeys,
         resolvedApiKey,
+        resolvedApiKeyEnv: slotPolicy.apiKeyEnv,
         resolvedBaseUrl,
+        endpointProtocol: slotPolicy.endpointProtocol,
+        useProxy: slotPolicy.useProxy,
+        resolvedProxyUrl: slotPolicy.proxyUrl,
         secrets,
         evalEnv,
       };
@@ -939,6 +1023,11 @@ export async function runEvalMatrix(
             `[runner] ${slot.slot_id} × ${benchmarkCase.case_id} (turn ${turnIndex}/${benchmarkCase.turns.length})`,
           );
 
+          await pacer.waitBeforeCall(
+            slotPolicy.providerId,
+            slotPolicy.pacing,
+          );
+
           const turnRecord = await adapter.runTurn({
             ctx: prepareCtx,
             session,
@@ -950,6 +1039,7 @@ export async function runEvalMatrix(
               options.matrix.schedule.turn_timeout_sec,
             rawLogStream,
           });
+          pacer.markCallFinished(slotPolicy.providerId);
           turns.push(turnRecord);
           if (turnRecord.session_id) {
             previousSessionId = turnRecord.session_id;
@@ -1045,7 +1135,11 @@ export async function runEvalMatrix(
             caseTriggeredCooldown = false;
           }
 
-          if (turnRecord.timed_out || turnRecord.exit_code !== 0) {
+          if (
+            turnRecord.timed_out ||
+            turnRecord.exit_code !== 0 ||
+            Boolean(turnRecord.infra_error)
+          ) {
             if (!caseInfraError) {
               caseInfraError =
                 turnRecord.infra_error ??
@@ -1065,6 +1159,9 @@ export async function runEvalMatrix(
       normalizeTraceSequenceNumbers(traceOutPath);
 
       const endedAtIso = new Date(clock.now()).toISOString();
+      const caseSecrets = Array.from(
+        new Set([...secrets, ...(resolvedApiKey ? [resolvedApiKey] : [])]),
+      );
       const meta: CaseArtifactMeta = {
         slot_id: slot.slot_id,
         case_id: benchmarkCase.case_id,
@@ -1072,8 +1169,9 @@ export async function runEvalMatrix(
         model_id: slot.model_id,
         skill_mode: slot.skill_mode,
         cache_mode: effectiveCacheMode,
-        provider_trust: slot.provider_trust,
+        provider_trust: slotPolicy.providerTrust,
         harness_version: harnessVersions[slot.harness_adapter],
+        ...(slot.harness_options ? { harness_options: slot.harness_options } : {}),
         started_at: startedAtIso,
         ended_at: endedAtIso,
         session_start_ts: sessionStartTs,
@@ -1082,12 +1180,12 @@ export async function runEvalMatrix(
       };
       fs.writeFileSync(
         path.join(artifactDir, 'meta.json'),
-        JSON.stringify(redactJsonObject(meta, secrets), null, 2),
+        JSON.stringify(redactJsonObject(meta, caseSecrets), null, 2),
         'utf8',
       );
       fs.writeFileSync(
         path.join(artifactDir, 'turns.json'),
-        JSON.stringify(redactJsonObject(turns, secrets), null, 2),
+        JSON.stringify(redactJsonObject(turns, caseSecrets), null, 2),
         'utf8',
       );
 
@@ -1144,26 +1242,55 @@ export async function runEvalMatrix(
       delete checkpoint.paused_reason;
       saveCheckpoint(checkpointPath, checkpoint);
 
-      // Normal inter-case spacing if more pending items remain
-      const hasRemaining = queue
+      // Normal inter-case spacing decoupled across Layer A (Wiki cold-live) and Layer B (ProviderPacer)
+      const nextPending = queue
         .slice(itemIdx + 1)
-        .some(
+        .find(
           (q) => !completedSet.has(`${q.slot.slot_id}::${q.benchmarkCase.case_id}`),
         );
-      if (
-        hasRemaining &&
-        !caseTriggeredCooldown &&
-        options.matrix.schedule.between_cases_delay_sec > 0
-      ) {
-        await clock.sleep(options.matrix.schedule.between_cases_delay_sec * 1000);
+      if (nextPending) {
+        const nextCacheMode: CacheMode =
+          nextPending.benchmarkCase.cache_mode_override ??
+          nextPending.slot.cache_mode;
+        const baseWikiSec =
+          nextCacheMode === 'cold-live'
+            ? options.matrix.schedule.between_cases_delay_sec
+            : (options.matrix.schedule.warm_between_cases_delay_sec ??
+              (hasProvidersRegistry
+                ? 0
+                : options.matrix.schedule.between_cases_delay_sec));
+        let wikiWaitMs = 0;
+        if (!caseTriggeredCooldown && baseWikiSec > 0) {
+          const legacyJitterSec =
+            !hasProvidersRegistry &&
+            options.matrix.schedule.between_cases_jitter_sec
+              ? options.matrix.schedule.between_cases_jitter_sec
+              : 0;
+          const jitterMs =
+            legacyJitterSec > 0 ? rng() * legacyJitterSec * 1000 : 0;
+          wikiWaitMs = Math.ceil(baseWikiSec * 1000 + jitterMs);
+        }
+        const nextSlotPolicy =
+          slotPolicies.get(nextPending.slot.slot_id) ??
+          resolveSlotProviderPolicy(nextPending.slot, options.matrix, evalEnv);
+        const providerWaitMs = pacer.computeRemainingWaitMs(
+          nextSlotPolicy.providerId,
+          nextSlotPolicy.pacing,
+        );
+        const totalWaitMs = Math.max(wikiWaitMs, providerWaitMs);
+        if (totalWaitMs > 0) {
+          await clock.sleep(totalWaitMs);
+        }
       }
     }
 
     if (!options.noAudit && options.onAuditRun) {
+      await ensureOffpeakWindow();
       await options.onAuditRun({
         runDir,
         matrix: options.matrix,
         cases: options.cases,
+        pacer,
       });
     }
 

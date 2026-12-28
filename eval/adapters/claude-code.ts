@@ -496,11 +496,18 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       'anthropic_default_haiku_model',
       'claude_code_subagent_model',
       'claude_code_max_context_tokens',
+      'https_proxy',
+      'http_proxy',
+      'all_proxy',
     ]);
     for (const existingKey of Object.keys(childEnv)) {
       if (keysToStrip.has(existingKey.toLowerCase())) {
         delete childEnv[existingKey];
       }
+    }
+    if (ctx.useProxy === true && ctx.resolvedProxyUrl) {
+      childEnv.HTTPS_PROXY = ctx.resolvedProxyUrl;
+      childEnv.HTTP_PROXY = ctx.resolvedProxyUrl;
     }
 
     childEnv.CLAUDE_CONFIG_DIR = claudeConfigDir;

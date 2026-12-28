@@ -1,13 +1,31 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadEvalEnv, resolveEvalDataDir } from '../config-loader.js';
-import { redactSecrets, type EvalClock } from '../process-utils.js';
+import {
+  extractSecretsFromEnv,
+  loadEvalEnv,
+  resolveEvalDataDir,
+} from '../config-loader.js';
+import {
+  redactSecrets,
+  systemEvalClock,
+  type EvalClock,
+} from '../process-utils.js';
+import {
+  JudgeComplianceError,
+  judgeMatrixUsesDshCli,
+  ProviderPacer,
+  resolveDecision2Policy,
+  resolveJudgeTargetPolicy,
+  waitForActiveOffpeakWindows,
+} from '../provider-policy.js';
 import type {
   BenchmarkCase,
   CaseArtifactMeta,
   CaseAuditVerdict,
   EvalJudgeConfig,
   EvalMatrixConfig,
+  EvalOffpeakWindow,
+  EvalProviderConfig,
   EvalSlotConfig,
   L2CaseSummary,
   L2RubricResult,
@@ -15,6 +33,10 @@ import type {
   NormalizedTraceEntry,
   TurnRecord,
 } from '../types.js';
+import {
+  DshJudgeTransport,
+  type HeadlessJudgeTransport,
+} from './dsh-judge-transport.js';
 import { runL1Audit, synthesizeOverallStatus } from './l1-rules.js';
 import {
   DecisionContractError,
@@ -90,12 +112,15 @@ export interface AuditCasePipelineParams {
   traces: NormalizedTraceEntry[];
   turns: TurnRecord[];
   judgeConfig?: EvalJudgeConfig;
+  providers?: Record<string, EvalProviderConfig>;
   env?: Record<string, string>;
   allowL2Fallback?: boolean;
   allowFreeTierPrivateL2?: boolean;
   l3SampleRate?: number;
   decision2Adapter?: DecisionJudgeAdapter | null;
   fallbackAdapter?: DecisionJudgeAdapter | null;
+  headlessTransport?: HeadlessJudgeTransport;
+  pacer?: ProviderPacer;
   l3Runner?: typeof runL3GenerativeJudge;
   fetchImpl?: FetchLike;
   clock?: EvalClock;
@@ -112,10 +137,13 @@ export async function auditCaseWithPipeline(
     traces,
     turns,
     judgeConfig,
+    providers,
     env = {},
     allowL2Fallback = false,
     allowFreeTierPrivateL2 = false,
     l3SampleRate = 0,
+    headlessTransport,
+    pacer,
     l3Runner = runL3GenerativeJudge,
     fetchImpl,
     clock,
@@ -152,178 +180,212 @@ export async function auditCaseWithPipeline(
     };
   }
 
-  const proxyUrl = resolveJudgeProxyUrl(judgeConfig, env);
+  const d2Policy = resolveDecision2Policy({
+    judgeConfig,
+    providers,
+    evalEnv: env,
+  });
   const slotFamily = inferModelFamily(
     slot.model_id,
     slot.model_family_override,
   );
   const sortedTurns = [...turns].sort((a, b) => a.turn_index - b.turn_index);
+  const envSecrets = extractSecretsFromEnv(env);
 
-  const decision2Key = env[judgeConfig.l2_decision2.api_key_env];
   const decision2Adapter: DecisionJudgeAdapter | null =
     params.decision2Adapter !== undefined
       ? params.decision2Adapter
-      : decision2Key
+      : d2Policy.apiKey
         ? new GeminiDecision2Adapter({
-            config: judgeConfig.l2_decision2,
-            apiKey: decision2Key,
-            proxyUrl,
+            config: {
+              ...judgeConfig.l2_decision2,
+              endpoint: d2Policy.endpoint,
+              api_key_env: d2Policy.apiKeyEnv,
+              max_input_tokens_per_min: d2Policy.maxInputTokensPerMin,
+              zero_retention_paid_tier: d2Policy.zeroRetentionPaidTier,
+            },
+            apiKey: d2Policy.apiKey,
+            proxyUrl: d2Policy.proxyUrl,
             clock,
             fetchImpl,
           })
         : null;
 
-  const fallbackKey = judgeConfig.l2_fallback
-    ? env[judgeConfig.l2_fallback.api_key_env]
-    : undefined;
+  const fallbackPolicy =
+    allowL2Fallback && judgeConfig.l2_fallback
+      ? resolveJudgeTargetPolicy({
+          role: 'l2_fallback',
+          providerRef: judgeConfig.l2_fallback.provider,
+          protocol: judgeConfig.l2_fallback.protocol,
+          baseUrl: judgeConfig.l2_fallback.base_url,
+          apiKeyEnv: judgeConfig.l2_fallback.api_key_env,
+          useProxy: judgeConfig.l2_fallback.use_proxy,
+          judgeConfig,
+          providers,
+          evalEnv: env,
+        })
+      : null;
+
+  let ownedFallbackTransport: DshJudgeTransport | null = null;
+  let ownedSharedTransport: DshJudgeTransport | null = null;
+  const effectiveTransport =
+    headlessTransport ??
+    ((allowL2Fallback && fallbackPolicy?.protocol === 'dsh-cli') ||
+    judgeMatrixUsesDshCli({ judgeConfig, providers, evalEnv: env })
+      ? (ownedSharedTransport = new DshJudgeTransport({
+          clock,
+          baseEnv: { ...process.env, ...env },
+        }))
+      : undefined);
+
   const fallbackAdapter: DecisionJudgeAdapter | null =
     params.fallbackAdapter !== undefined
       ? params.fallbackAdapter
-      : allowL2Fallback && judgeConfig.l2_fallback && fallbackKey
+      : allowL2Fallback && judgeConfig.l2_fallback && fallbackPolicy?.apiKey
         ? new GenerativeL2FallbackAdapter({
             fallbackConfig: judgeConfig.l2_fallback,
             thresholds: judgeConfig.l2_decision2,
-            apiKey: fallbackKey,
-            proxyUrl,
+            apiKey: fallbackPolicy.apiKey,
+            resolvedProtocol: fallbackPolicy.protocol,
+            resolvedBaseUrl: fallbackPolicy.baseUrl,
+            providerId: fallbackPolicy.providerId,
+            billingMode: fallbackPolicy.billingMode,
+            useProxy: fallbackPolicy.useProxy,
+            proxyUrl: fallbackPolicy.proxyUrl,
+            pacing: fallbackPolicy.pacing,
+            pacer,
+            headlessTransport:
+              effectiveTransport ??
+              (fallbackPolicy.protocol === 'dsh-cli'
+                ? (ownedFallbackTransport = new DshJudgeTransport({
+                    clock,
+                    baseEnv: { ...process.env, ...env },
+                  }))
+                : undefined),
+            secrets: envSecrets,
             clock,
             fetchImpl,
           })
         : null;
 
-  const l2TurnResults: L2RubricResult[] = [];
-  for (const turnRecord of sortedTurns) {
-    const benchTurn =
-      benchmarkCase.turns[turnRecord.turn_index - 1] ?? benchmarkCase.turns[0]!;
-    const packedInput = packLosslessTurnEvidence({
-      benchmarkCase,
-      turn: benchTurn,
-      turnRecord,
-      allTurns: sortedTurns,
-      traces,
-      l1,
-    });
-    const questions = buildL2Questions({
-      benchmarkCase,
-      turn: benchTurn,
-      turnIndex: turnRecord.turn_index,
-    });
-    const estimatedTokens = estimateDecisionInputTokens(packedInput);
+  let l2TurnResults: L2RubricResult[] = [];
+  let l2!: L2CaseSummary;
+  let l3: L3AttributionReport | undefined;
+  let l3InfraError = false;
+  let l3ErrorMsg: string | undefined;
 
-    // Guard 1: Same-family Gemini bypass -> straight to heterogeneous L3
-    if (slotFamily === 'gemini') {
-      l2TurnResults.push({
-        turn_index: turnRecord.turn_index,
-        engine: 'skipped',
-        skip_reason: 'SAME_FAMILY_BYPASS',
-        input_tokens_estimated: estimatedTokens,
-        latency_ms: 0,
-        noul_probs: {},
-        scores: {},
-        escalate_to_l3: true,
-        escalation_reasons: ['SAME_FAMILY_BYPASS'],
+  try {
+    for (const turnRecord of sortedTurns) {
+      const benchTurn =
+        benchmarkCase.turns[turnRecord.turn_index - 1] ?? benchmarkCase.turns[0]!;
+      const packedInput = packLosslessTurnEvidence({
+        benchmarkCase,
+        turn: benchTurn,
+        turnRecord,
+        allTurns: sortedTurns,
+        traces,
+        l1,
       });
-      continue;
-    }
-
-    // Guard 2: Private benchmark cases must skip Google AI Studio free tier
-    if (
-      benchmarkCase.is_private === true &&
-      judgeConfig.l2_decision2.zero_retention_paid_tier !== true &&
-      !allowFreeTierPrivateL2
-    ) {
-      l2TurnResults.push({
-        turn_index: turnRecord.turn_index,
-        engine: 'skipped',
-        skip_reason: 'PRIVATE_CASE_SKIPPED_FREE_TIER',
-        input_tokens_estimated: estimatedTokens,
-        latency_ms: 0,
-        noul_probs: {},
-        scores: {},
-        escalate_to_l3: true,
-        escalation_reasons: ['PRIVATE_CASE_SKIPPED_FREE_TIER'],
+      const questions = buildL2Questions({
+        benchmarkCase,
+        turn: benchTurn,
+        turnIndex: turnRecord.turn_index,
       });
-      continue;
-    }
+      const estimatedTokens = estimateDecisionInputTokens(packedInput);
 
-    const evalParams = {
-      benchmarkCase,
-      slot,
-      turn: benchTurn,
-      turnRecord,
-      allTurns: sortedTurns,
-      traces,
-      l1,
-      packedInput,
-      questions,
-      estimatedTokens,
-    };
-
-    const runFallbackSafely = async (): Promise<L2RubricResult> => {
-      if (!fallbackAdapter) {
-        return {
-          turn_index: turnRecord.turn_index,
-          engine: 'skipped',
-          skip_reason: 'L2_FALLBACK_NOT_CONFIGURED',
-          input_tokens_estimated: estimatedTokens,
-          latency_ms: 0,
-          noul_probs: {},
-          scores: {},
-          escalate_to_l3: false,
-          escalation_reasons: [],
-        };
-      }
-      try {
-        return await fallbackAdapter.evaluateTurn(evalParams);
-      } catch (fbErr) {
-        const msg = fbErr instanceof Error ? fbErr.message : String(fbErr);
-        return {
-          turn_index: turnRecord.turn_index,
-          engine: 'skipped',
-          skip_reason: `L2_FALLBACK_FAILED: ${msg.slice(0, 140)}`,
-          input_tokens_estimated: estimatedTokens,
-          latency_ms: 0,
-          noul_probs: {},
-          scores: {},
-          escalate_to_l3: false,
-          escalation_reasons: [],
-        };
-      }
-    };
-
-    if (!decision2Adapter) {
-      if (allowL2Fallback && fallbackAdapter) {
-        l2TurnResults.push(await runFallbackSafely());
-      } else {
+      // Guard 1: Same-family Gemini bypass -> straight to heterogeneous L3
+      if (slotFamily === 'gemini') {
         l2TurnResults.push({
           turn_index: turnRecord.turn_index,
           engine: 'skipped',
-          skip_reason: 'MISSING_L2_API_KEY',
+          skip_reason: 'SAME_FAMILY_BYPASS',
           input_tokens_estimated: estimatedTokens,
           latency_ms: 0,
           noul_probs: {},
           scores: {},
-          escalate_to_l3: false,
-          escalation_reasons: [],
+          escalate_to_l3: true,
+          escalation_reasons: ['SAME_FAMILY_BYPASS'],
         });
+        continue;
       }
-      continue;
-    }
 
-    try {
-      l2TurnResults.push(await decision2Adapter.evaluateTurn(evalParams));
-    } catch (err) {
-      // HTTP 400/401/403/404/422 or schema mismatch MUST abort immediately
-      if (err instanceof DecisionContractError) {
-        throw err;
+      // Guard 2: Private benchmark cases must skip Google AI Studio free tier
+      if (
+        benchmarkCase.is_private === true &&
+        !d2Policy.zeroRetentionPaidTier &&
+        !allowFreeTierPrivateL2
+      ) {
+        l2TurnResults.push({
+          turn_index: turnRecord.turn_index,
+          engine: 'skipped',
+          skip_reason: 'PRIVATE_CASE_SKIPPED_FREE_TIER',
+          input_tokens_estimated: estimatedTokens,
+          latency_ms: 0,
+          noul_probs: {},
+          scores: {},
+          escalate_to_l3: true,
+          escalation_reasons: ['PRIVATE_CASE_SKIPPED_FREE_TIER'],
+        });
+        continue;
       }
-      if (err instanceof DecisionTransientError) {
+
+      const evalParams = {
+        benchmarkCase,
+        slot,
+        turn: benchTurn,
+        turnRecord,
+        allTurns: sortedTurns,
+        traces,
+        l1,
+        packedInput,
+        questions,
+        estimatedTokens,
+      };
+
+      const runFallbackSafely = async (): Promise<L2RubricResult> => {
+        if (!fallbackAdapter) {
+          return {
+            turn_index: turnRecord.turn_index,
+            engine: 'skipped',
+            skip_reason: 'L2_FALLBACK_NOT_CONFIGURED',
+            input_tokens_estimated: estimatedTokens,
+            latency_ms: 0,
+            noul_probs: {},
+            scores: {},
+            escalate_to_l3: false,
+            escalation_reasons: [],
+          };
+        }
+        try {
+          return await fallbackAdapter.evaluateTurn(evalParams);
+        } catch (fbErr) {
+          if (fbErr instanceof JudgeComplianceError) {
+            throw fbErr;
+          }
+          const rawMsg = fbErr instanceof Error ? fbErr.message : String(fbErr);
+          const safeMsg = redactSecrets(rawMsg, envSecrets).slice(0, 140);
+          return {
+            turn_index: turnRecord.turn_index,
+            engine: 'skipped',
+            skip_reason: `L2_FALLBACK_FAILED: ${safeMsg}`,
+            input_tokens_estimated: estimatedTokens,
+            latency_ms: 0,
+            noul_probs: {},
+            scores: {},
+            escalate_to_l3: false,
+            escalation_reasons: [],
+          };
+        }
+      };
+
+      if (!decision2Adapter) {
         if (allowL2Fallback && fallbackAdapter) {
           l2TurnResults.push(await runFallbackSafely());
         } else {
           l2TurnResults.push({
             turn_index: turnRecord.turn_index,
             engine: 'skipped',
-            skip_reason: `L2_TRANSIENT_UNAVAILABLE: ${err.message.slice(0, 140)}`,
+            skip_reason: 'MISSING_L2_API_KEY',
             input_tokens_estimated: estimatedTokens,
             latency_ms: 0,
             noul_probs: {},
@@ -334,56 +396,107 @@ export async function auditCaseWithPipeline(
         }
         continue;
       }
-      throw err;
+
+      try {
+        l2TurnResults.push(await decision2Adapter.evaluateTurn(evalParams));
+      } catch (err) {
+        // HTTP 400/401/403/404/422 or schema mismatch MUST abort immediately
+        if (err instanceof DecisionContractError) {
+          throw err;
+        }
+        if (err instanceof DecisionTransientError) {
+          if (allowL2Fallback && fallbackAdapter) {
+            l2TurnResults.push(await runFallbackSafely());
+          } else {
+            l2TurnResults.push({
+              turn_index: turnRecord.turn_index,
+              engine: 'skipped',
+              skip_reason: `L2_TRANSIENT_UNAVAILABLE: ${err.message.slice(0, 140)}`,
+              input_tokens_estimated: estimatedTokens,
+              latency_ms: 0,
+              noul_probs: {},
+              scores: {},
+              escalate_to_l3: false,
+              escalation_reasons: [],
+            });
+          }
+          continue;
+        }
+        throw err;
+      }
     }
-  }
 
-  const l2 = aggregateL2Turns(l2TurnResults);
+    l2 = aggregateL2Turns(l2TurnResults);
 
-  // Determine L3 escalation triggers
-  const triggeredBy: string[] = [];
-  if (l1.findings.some((f) => f.severity === 'HARD_FAIL')) {
-    triggeredBy.push('L1_HARD_FAIL');
-  }
-  if (l1.findings.some((f) => f.severity === 'HARD_ALERT')) {
-    triggeredBy.push('L1_HARD_ALERT');
-  }
-  if (l1.findings.some((f) => f.code === 'REFUSAL_WITHOUT_LOOKUP')) {
-    triggeredBy.push('L1_REFUSAL_WITHOUT_LOOKUP');
-  }
-  if (l2.escalate_to_l3) {
-    triggeredBy.push(...l2.escalation_reasons);
-  }
-  if (triggeredBy.length === 0 && l3SampleRate > 0 && rng() < l3SampleRate) {
-    triggeredBy.push('L3_RANDOM_SAMPLE');
-  }
+    // Determine L3 escalation triggers
+    const triggeredBy: string[] = [];
+    if (l1.findings.some((f) => f.severity === 'HARD_FAIL')) {
+      triggeredBy.push('L1_HARD_FAIL');
+    }
+    if (l1.findings.some((f) => f.severity === 'HARD_ALERT')) {
+      triggeredBy.push('L1_HARD_ALERT');
+    }
+    if (l1.findings.some((f) => f.code === 'REFUSAL_WITHOUT_LOOKUP')) {
+      triggeredBy.push('L1_REFUSAL_WITHOUT_LOOKUP');
+    }
+    if (l2.escalate_to_l3) {
+      triggeredBy.push(...l2.escalation_reasons);
+    }
+    if (triggeredBy.length === 0 && l3SampleRate > 0 && rng() < l3SampleRate) {
+      triggeredBy.push('L3_RANDOM_SAMPLE');
+    }
 
-  let l3: L3AttributionReport | undefined;
-  let l3InfraError = false;
-  let l3ErrorMsg: string | undefined;
-  if (triggeredBy.length > 0) {
-    try {
-      l3 = await l3Runner({
-        benchmarkCase,
-        slot,
-        judgeConfig,
-        env,
-        turns: sortedTurns,
-        traces,
-        l1,
-        l2,
-        triggeredBy,
-        proxyUrl,
-        fetchImpl,
-      });
-    } catch (err) {
-      l3InfraError = true;
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      const envSecrets = Object.values(env).filter((v) => v.length >= 8);
-      l3ErrorMsg = redactSecrets(rawMsg, envSecrets).slice(0, 400);
-      console.error(
-        `[audit] L3 judge error on ${slot.slot_id}::${benchmarkCase.case_id}: ${l3ErrorMsg}`,
-      );
+    if (triggeredBy.length > 0) {
+      try {
+        l3 = await l3Runner({
+          benchmarkCase,
+          slot,
+          judgeConfig,
+          providers,
+          env,
+          turns: sortedTurns,
+          traces,
+          l1,
+          l2,
+          triggeredBy,
+          proxyUrl: undefined,
+          headlessTransport: effectiveTransport,
+          pacer,
+          clock,
+          fetchImpl,
+        });
+      } catch (err) {
+        if (err instanceof JudgeComplianceError) {
+          throw err;
+        }
+        l3InfraError = true;
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        l3ErrorMsg = redactSecrets(rawMsg, envSecrets).slice(0, 400);
+        console.error(
+          `[audit] L3 judge error on ${slot.slot_id}::${benchmarkCase.case_id}: ${l3ErrorMsg}`,
+        );
+      }
+    }
+  } finally {
+    await ownedFallbackTransport?.close();
+    await ownedSharedTransport?.close();
+    if (
+      params.decision2Adapter === undefined &&
+      decision2Adapter &&
+      'close' in decision2Adapter &&
+      typeof (decision2Adapter as { close?: () => Promise<void> }).close ===
+        'function'
+    ) {
+      await (decision2Adapter as { close: () => Promise<void> }).close();
+    }
+    if (
+      params.fallbackAdapter === undefined &&
+      fallbackAdapter &&
+      'close' in fallbackAdapter &&
+      typeof (fallbackAdapter as { close?: () => Promise<void> }).close ===
+        'function'
+    ) {
+      await (fallbackAdapter as { close: () => Promise<void> }).close();
     }
   }
 
@@ -435,6 +548,10 @@ export async function auditRunDirectory(params: {
   allowFreeTierPrivateL2?: boolean;
   l3SampleRate?: number;
   reAudit?: boolean;
+  ignoreOffpeak?: boolean;
+  waitForWindow?: boolean;
+  pacer?: ProviderPacer;
+  headlessTransport?: HeadlessJudgeTransport;
   clock?: EvalClock;
   fetchImpl?: FetchLike;
 }): Promise<{ summary: RunSummaryStats; verdicts: CaseAuditVerdict[] }> {
@@ -447,6 +564,10 @@ export async function auditRunDirectory(params: {
     allowFreeTierPrivateL2 = false,
     l3SampleRate = 0,
     reAudit = false,
+    ignoreOffpeak = false,
+    waitForWindow = false,
+    pacer: injectedPacer,
+    headlessTransport: injectedTransport,
     clock,
     fetchImpl,
   } = params;
@@ -463,36 +584,144 @@ export async function auditRunDirectory(params: {
   );
 
   const resolvedDataDir = resolveEvalDataDir(dataDir);
-  const { env } = loadEvalEnv(resolvedDataDir);
+  const { env, secrets: loadedSecrets } = loadEvalEnv(resolvedDataDir);
+  const envSecrets = Array.from(
+    new Set([...loadedSecrets, ...extractSecretsFromEnv(env)]),
+  );
+  const effectiveClock = clock ?? systemEvalClock;
+  const sharedPacer = injectedPacer ?? new ProviderPacer({ clock: effectiveClock });
+
+  // Pre-validate all reachable judge targets for compliance and collect source-level offpeak windows
+  const activeJudgeWindows: Array<{ source: string; window: EvalOffpeakWindow }> = [];
+  const seenWindowKeys = new Set<string>();
+  const addWindow = (source: string, win: EvalOffpeakWindow | undefined): void => {
+    if (!win) return;
+    const key = `${win.start}|${win.end}|${Boolean(win.weekend_all_day)}`;
+    if (seenWindowKeys.has(key)) return;
+    seenWindowKeys.add(key);
+    activeJudgeWindows.push({ source, window: win });
+  };
 
   // Share a single Decision 2 adapter across the entire run so 45K TPM limiter persists across cases
-  const proxyUrl = resolveJudgeProxyUrl(matrix?.judge, env);
-  const decision2Key = matrix?.judge
-    ? env[matrix.judge.l2_decision2.api_key_env]
-    : undefined;
+  const d2Policy = matrix?.judge
+    ? resolveDecision2Policy({
+        judgeConfig: matrix.judge,
+        providers: matrix.providers,
+        evalEnv: env,
+      })
+    : null;
+  if (d2Policy?.offpeakWindow) {
+    addWindow(`judge:l2_decision2:${d2Policy.providerId}`, d2Policy.offpeakWindow);
+  }
+
+  if (matrix?.judge) {
+    const l3 = matrix.judge.l3_generative;
+    const l3PrimaryPolicy = resolveJudgeTargetPolicy({
+      role: 'l3_primary',
+      providerRef: l3.provider,
+      protocol: l3.protocol,
+      baseUrl: l3.base_url,
+      apiKeyEnv: l3.api_key_env,
+      useProxy: l3.use_proxy,
+      judgeConfig: matrix.judge,
+      providers: matrix.providers,
+      evalEnv: env,
+    });
+    addWindow(`judge:l3_primary:${l3PrimaryPolicy.providerId}`, l3PrimaryPolicy.offpeakWindow);
+
+    if (l3.secondary_model && (l3.secondary_provider || l3.secondary_base_url)) {
+      const l3SecondaryPolicy = resolveJudgeTargetPolicy({
+        role: 'l3_secondary',
+        providerRef: l3.secondary_provider,
+        protocol: l3.secondary_protocol,
+        baseUrl: l3.secondary_base_url,
+        apiKeyEnv: l3.secondary_api_key_env,
+        useProxy: l3.secondary_use_proxy,
+        judgeConfig: matrix.judge,
+        providers: matrix.providers,
+        evalEnv: env,
+      });
+      addWindow(
+        `judge:l3_secondary:${l3SecondaryPolicy.providerId}`,
+        l3SecondaryPolicy.offpeakWindow,
+      );
+    }
+  }
+
   const sharedDecision2 =
-    matrix?.judge && decision2Key
+    matrix?.judge && d2Policy?.apiKey
       ? new GeminiDecision2Adapter({
-          config: matrix.judge.l2_decision2,
-          apiKey: decision2Key,
-          proxyUrl,
-          clock,
+          config: {
+            ...matrix.judge.l2_decision2,
+            endpoint: d2Policy.endpoint,
+            api_key_env: d2Policy.apiKeyEnv,
+            max_input_tokens_per_min: d2Policy.maxInputTokensPerMin,
+            zero_retention_paid_tier: d2Policy.zeroRetentionPaidTier,
+          },
+          apiKey: d2Policy.apiKey,
+          proxyUrl: d2Policy.proxyUrl,
+          clock: effectiveClock,
           fetchImpl,
         })
       : null;
 
-  const fallbackKey =
-    matrix?.judge?.l2_fallback
-      ? env[matrix.judge.l2_fallback.api_key_env]
-      : undefined;
+  const fallbackPolicy =
+    allowL2Fallback && matrix?.judge?.l2_fallback
+      ? resolveJudgeTargetPolicy({
+          role: 'l2_fallback',
+          providerRef: matrix.judge.l2_fallback.provider,
+          protocol: matrix.judge.l2_fallback.protocol,
+          baseUrl: matrix.judge.l2_fallback.base_url,
+          apiKeyEnv: matrix.judge.l2_fallback.api_key_env,
+          useProxy: matrix.judge.l2_fallback.use_proxy,
+          judgeConfig: matrix.judge,
+          providers: matrix.providers,
+          evalEnv: env,
+        })
+      : null;
+  if (fallbackPolicy?.offpeakWindow) {
+    addWindow(`judge:l2_fallback:${fallbackPolicy.providerId}`, fallbackPolicy.offpeakWindow);
+  }
+
+  await waitForActiveOffpeakWindows({
+    windows: activeJudgeWindows,
+    clock: effectiveClock,
+    waitForWindow,
+    ignoreOffpeak,
+  });
+
+  let ownedDshTransport: DshJudgeTransport | null = null;
+  const sharedDshTransport =
+    injectedTransport ??
+    (matrix?.judge &&
+    judgeMatrixUsesDshCli({
+      judgeConfig: matrix.judge,
+      providers: matrix.providers,
+      evalEnv: env,
+    })
+      ? (ownedDshTransport = new DshJudgeTransport({
+          clock: effectiveClock,
+          baseEnv: { ...process.env, ...env },
+        }))
+      : undefined);
+
   const sharedFallback =
-    allowL2Fallback && matrix?.judge?.l2_fallback && fallbackKey
+    allowL2Fallback && matrix?.judge?.l2_fallback && fallbackPolicy?.apiKey
       ? new GenerativeL2FallbackAdapter({
           fallbackConfig: matrix.judge.l2_fallback,
           thresholds: matrix.judge.l2_decision2,
-          apiKey: fallbackKey,
-          proxyUrl,
-          clock,
+          apiKey: fallbackPolicy.apiKey,
+          resolvedProtocol: fallbackPolicy.protocol,
+          resolvedBaseUrl: fallbackPolicy.baseUrl,
+          providerId: fallbackPolicy.providerId,
+          billingMode: fallbackPolicy.billingMode,
+          useProxy: fallbackPolicy.useProxy,
+          proxyUrl: fallbackPolicy.proxyUrl,
+          pacing: fallbackPolicy.pacing,
+          pacer: sharedPacer,
+          headlessTransport: sharedDshTransport,
+          secrets: envSecrets,
+          clock: effectiveClock,
           fetchImpl,
         })
       : null;
@@ -547,6 +776,9 @@ export async function auditRunDirectory(params: {
           provider_trust: meta.provider_trust,
           skill_mode: meta.skill_mode,
           cache_mode: meta.cache_mode,
+          ...(meta.harness_options
+            ? { harness_options: meta.harness_options }
+            : {}),
         };
 
         const verdict = await auditCaseWithPipeline({
@@ -556,12 +788,15 @@ export async function auditRunDirectory(params: {
           traces,
           turns,
           judgeConfig: matrix?.judge,
+          providers: matrix?.providers,
           env,
           allowL2Fallback,
           allowFreeTierPrivateL2,
           l3SampleRate,
           decision2Adapter: sharedDecision2,
           fallbackAdapter: sharedFallback,
+          headlessTransport: sharedDshTransport,
+          pacer: sharedPacer,
           fetchImpl,
           clock,
         });
@@ -577,6 +812,7 @@ export async function auditRunDirectory(params: {
   } finally {
     await sharedDecision2?.close();
     await sharedFallback?.close();
+    await ownedDshTransport?.close();
   }
 
   const runId = path.basename(resolvedRunDir);

@@ -13,19 +13,57 @@ export type HarnessAdapterId =
   | 'manual-import';
 export type HarnessTier = 'tier0' | 'tier1' | 'manual';
 export type ProviderTrust = 'direct_official' | 'third_party_relay';
+export type ApiBillingMode = 'subscription' | 'pay_as_you_go' | 'free_api';
+export type HeadlessJudgeHarnessId = 'dsh-cli';
+export type EvalJudgeProtocol = 'openai' | 'anthropic' | HeadlessJudgeHarnessId;
 export type SkillMode = 'pure_mcp' | 'mcp_skill';
 export type CacheMode = 'cold-live' | 'warm-live';
 
+export interface EvalOffpeakWindow {
+  start: string;
+  end: string;
+  weekend_all_day?: boolean;
+}
+
+export interface EvalProviderPacingConfig {
+  min_interval_sec: number;
+  jitter_sec?: number;
+  rate_limit_backoff_sec?: number[];
+}
+
+export interface EvalProviderConfig {
+  billing_mode: ApiBillingMode;
+  provider_trust: ProviderTrust;
+  api_key_env: string;
+  endpoints?: {
+    openai?: string;
+    openai_env?: string;
+    anthropic?: string;
+    anthropic_env?: string;
+    gemini_decisions?: string;
+  };
+  use_proxy?: boolean;
+  proxy_env?: string;
+  zero_retention_paid_tier?: boolean;
+  max_input_tokens_per_min?: number;
+  headless_judge_harness?: HeadlessJudgeHarnessId;
+  allowed_harnesses?: HarnessAdapterId[];
+  pacing?: EvalProviderPacingConfig;
+  offpeak_window?: EvalOffpeakWindow;
+}
+
 export interface EvalSlotConfig {
   slot_id: string;
+  provider?: string;
+  endpoint_protocol?: 'openai' | 'anthropic';
   harness_adapter: HarnessAdapterId;
   model_id: string;
   model_family_override?: string;
   provider_name?: string;
   base_url?: string;
   base_url_env?: string;
-  api_key_env: string;
-  provider_trust: ProviderTrust;
+  api_key_env?: string;
+  provider_trust?: ProviderTrust;
   skill_mode: SkillMode;
   cache_mode: CacheMode;
   warm_cache_seed?: string;
@@ -55,14 +93,12 @@ export interface EvalSlotConfig {
 
 export interface EvalScheduleConfig {
   between_cases_delay_sec: number;
+  warm_between_cases_delay_sec?: number;
+  between_cases_jitter_sec?: number;
   cooldown_buffer_sec: number;
   max_consecutive_cooldown_cases: number;
   turn_timeout_sec: number;
-  offpeak_window?: {
-    start: string;
-    end: string;
-    weekend_all_day?: boolean;
-  };
+  offpeak_window?: EvalOffpeakWindow;
 }
 
 export interface EvalJudgeConfig {
@@ -71,34 +107,43 @@ export interface EvalJudgeConfig {
     http_proxy_env?: string;
   };
   l2_decision2: {
-    endpoint: string;
+    provider?: string;
+    endpoint?: string;
     model: string;
-    api_key_env: string;
+    api_key_env?: string;
+    use_proxy?: boolean;
     zero_retention_paid_tier?: boolean;
-    max_input_tokens_per_min: number;
+    max_input_tokens_per_min?: number;
     escalation_prob_threshold: number;
     min_score_threshold: number;
   };
   l2_fallback?: {
-    protocol: 'openai' | 'anthropic';
-    base_url: string;
+    provider?: string;
+    protocol?: EvalJudgeProtocol;
+    base_url?: string;
     model: string;
-    api_key_env: string;
+    api_key_env?: string;
+    use_proxy?: boolean;
   };
   l3_generative: {
-    protocol: 'openai' | 'anthropic';
-    base_url: string;
+    provider?: string;
+    protocol?: EvalJudgeProtocol;
+    base_url?: string;
     model: string;
-    api_key_env: string;
-    secondary_protocol?: 'openai' | 'anthropic';
+    api_key_env?: string;
+    use_proxy?: boolean;
+    secondary_provider?: string;
+    secondary_protocol?: EvalJudgeProtocol;
     secondary_base_url?: string;
     secondary_model?: string;
     secondary_api_key_env?: string;
+    secondary_use_proxy?: boolean;
   };
 }
 
 export interface EvalMatrixConfig {
   schema_version: '1.0';
+  providers?: Record<string, EvalProviderConfig>;
   schedule: EvalScheduleConfig;
   judge: EvalJudgeConfig;
   slots: EvalSlotConfig[];
@@ -236,6 +281,7 @@ export interface CaseArtifactMeta {
   cache_mode: CacheMode;
   provider_trust: ProviderTrust;
   harness_version?: string;
+  harness_options?: EvalSlotConfig['harness_options'];
   started_at: string;
   ended_at: string;
   session_start_ts: number;

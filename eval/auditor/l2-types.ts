@@ -1,8 +1,14 @@
+import { resolveJudgeTargetPolicy } from '../provider-policy.js';
 import type {
+  ApiBillingMode,
   BenchmarkCase,
   BenchmarkTurn,
   EvalJudgeConfig,
+  EvalJudgeProtocol,
+  EvalProviderConfig,
+  EvalProviderPacingConfig,
   EvalSlotConfig,
+  HeadlessJudgeHarnessId,
   L1Report,
   L2RubricResult,
   NormalizedTraceEntry,
@@ -52,16 +58,24 @@ export function inferModelFamily(
 }
 
 export interface ResolvedL3Target {
-  protocol: 'openai' | 'anthropic';
+  protocol: EvalJudgeProtocol;
   baseUrl: string;
   model: string;
   apiKeyEnv: string;
   isSecondary: boolean;
+  providerId?: string;
+  billingMode?: ApiBillingMode;
+  useProxy?: boolean;
+  proxyUrl?: string;
+  pacing?: EvalProviderPacingConfig;
+  headlessJudgeHarness?: HeadlessJudgeHarnessId;
 }
 
 export function resolveL3TargetForSlot(
   slot: Pick<EvalSlotConfig, 'model_id' | 'model_family_override'>,
   judge: EvalJudgeConfig,
+  providers?: Record<string, EvalProviderConfig>,
+  evalEnv: Record<string, string> = {},
 ): ResolvedL3Target {
   const slotFamily = inferModelFamily(
     slot.model_id,
@@ -69,29 +83,40 @@ export function resolveL3TargetForSlot(
   );
   const primaryFamily = inferModelFamily(judge.l3_generative.model);
 
-  if (
-    slotFamily !== 'other' &&
-    slotFamily === primaryFamily &&
-    judge.l3_generative.secondary_model &&
-    judge.l3_generative.secondary_base_url &&
-    judge.l3_generative.secondary_api_key_env
-  ) {
-    return {
-      protocol:
-        judge.l3_generative.secondary_protocol ?? judge.l3_generative.protocol,
-      baseUrl: judge.l3_generative.secondary_base_url,
-      model: judge.l3_generative.secondary_model,
-      apiKeyEnv: judge.l3_generative.secondary_api_key_env,
-      isSecondary: true,
-    };
-  }
+  const hasSecondary =
+    Boolean(judge.l3_generative.secondary_model) &&
+    (Boolean(judge.l3_generative.secondary_provider) ||
+      (Boolean(judge.l3_generative.secondary_base_url) &&
+        Boolean(judge.l3_generative.secondary_api_key_env)));
+
+  const useSecondary =
+    slotFamily !== 'other' && slotFamily === primaryFamily && hasSecondary;
+
+  const l3 = judge.l3_generative;
+  const resolved = resolveJudgeTargetPolicy({
+    role: useSecondary ? 'l3_secondary' : 'l3_primary',
+    providerRef: useSecondary ? l3.secondary_provider : l3.provider,
+    protocol: useSecondary ? l3.secondary_protocol : l3.protocol,
+    baseUrl: useSecondary ? l3.secondary_base_url : l3.base_url,
+    apiKeyEnv: useSecondary ? l3.secondary_api_key_env : l3.api_key_env,
+    useProxy: useSecondary ? l3.secondary_use_proxy : l3.use_proxy,
+    judgeConfig: judge,
+    providers,
+    evalEnv,
+  });
 
   return {
-    protocol: judge.l3_generative.protocol,
-    baseUrl: judge.l3_generative.base_url,
-    model: judge.l3_generative.model,
-    apiKeyEnv: judge.l3_generative.api_key_env,
-    isSecondary: false,
+    protocol: resolved.protocol,
+    baseUrl: resolved.baseUrl,
+    model: useSecondary ? l3.secondary_model! : l3.model,
+    apiKeyEnv: resolved.apiKeyEnv,
+    isSecondary: useSecondary,
+    providerId: resolved.providerId,
+    billingMode: resolved.billingMode,
+    useProxy: resolved.useProxy,
+    proxyUrl: resolved.proxyUrl,
+    pacing: resolved.pacing,
+    headlessJudgeHarness: resolved.headlessJudgeHarness,
   };
 }
 

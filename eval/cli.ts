@@ -2,11 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ClaudeCodeAdapter } from './adapters/claude-code.js';
+import { DshAdapter } from './adapters/dsh.js';
+import { HermesAdapter } from './adapters/hermes.js';
 import {
   importManualCase,
   markManualCursor,
 } from './adapters/manual-import.js';
 import type { HarnessAdapter } from './adapters/types.js';
+import { DshJudgeTransport } from './auditor/dsh-judge-transport.js';
 import { auditRunDirectory } from './auditor/pipeline.js';
 import {
   buildRunSummary,
@@ -19,6 +22,7 @@ import {
   loadMatrixConfig,
   resolveEvalDataDir,
 } from './config-loader.js';
+import { judgeMatrixUsesDshCli } from './provider-policy.js';
 import { runEvalMatrix } from './runner.js';
 import { runContractSentinelForSlots } from './sentinel.js';
 import type {
@@ -83,7 +87,11 @@ function getCsvFlag(parsed: ParsedCliArgs, name: string): string[] | undefined {
 function createDefaultAdapters(): Map<HarnessAdapterId, HarnessAdapter> {
   const map = new Map<HarnessAdapterId, HarnessAdapter>();
   const cc = new ClaudeCodeAdapter();
+  const dsh = new DshAdapter();
+  const hermes = new HermesAdapter();
   map.set(cc.id, cc);
+  map.set(dsh.id, dsh);
+  map.set(hermes.id, hermes);
   return map;
 }
 
@@ -216,6 +224,8 @@ async function handleAudit(parsed: ParsedCliArgs): Promise<void> {
     allowFreeTierPrivateL2: parsed.booleans.has('allow-free-tier-private-l2'),
     l3SampleRate: Number.isFinite(l3SampleRate) ? l3SampleRate : 0,
     reAudit: parsed.booleans.has('re-audit'),
+    ignoreOffpeak: parsed.booleans.has('ignore-offpeak'),
+    waitForWindow: parsed.booleans.has('wait-for-window'),
   });
 
   console.log(
@@ -255,11 +265,12 @@ async function handleRun(parsed: ParsedCliArgs): Promise<void> {
     waitForWindow: parsed.booleans.has('wait-for-window'),
     ignoreOffpeak: parsed.booleans.has('ignore-offpeak'),
     noAudit: parsed.booleans.has('no-audit'),
+    allowL2Fallback: parsed.booleans.has('allow-l2-fallback'),
     keepSandbox: parsed.booleans.has('keep-sandbox'),
     forceUnlock: parsed.booleans.has('force-unlock'),
     skipContractSentinel: parsed.booleans.has('skip-contract-sentinel'),
     dryRun: parsed.booleans.has('dry-run'),
-    onAuditRun: async ({ runDir }) => {
+    onAuditRun: async ({ runDir, pacer }) => {
       const { summary } = await auditRunDirectory({
         runDir,
         cases,
@@ -269,6 +280,9 @@ async function handleRun(parsed: ParsedCliArgs): Promise<void> {
         allowFreeTierPrivateL2: parsed.booleans.has('allow-free-tier-private-l2'),
         l3SampleRate: Number.isFinite(l3SampleRate) ? l3SampleRate : 0,
         reAudit: true,
+        ignoreOffpeak: parsed.booleans.has('ignore-offpeak'),
+        waitForWindow: parsed.booleans.has('wait-for-window'),
+        pacer,
       });
       console.log(
         `[audit] Completed ${summary.total_cases} case(s): PASS=${summary.counts.PASS}, PASS_RECOVERY=${summary.counts.PASS_RECOVERY}, WARN=${summary.counts.WARN}, FAIL=${summary.counts.FAIL}, INFRA=${summary.counts.INFRA_ERROR}, UNVERIFIED_L1_ONLY=${summary.counts.UNVERIFIED_L1_ONLY}`,
@@ -290,10 +304,10 @@ async function handleDoctor(parsed: ParsedCliArgs): Promise<void> {
   const adapters = createDefaultAdapters();
   const forceVerify = parsed.booleans.has('verify-contracts');
 
-  const slots = configPath
-    ? loadMatrixConfig(configPath).slots.filter(
-        (s) => s.harness_adapter !== 'manual-import',
-      )
+  const { env: evalEnv } = loadEvalEnv(dataDir);
+  const loadedMatrix = configPath ? loadMatrixConfig(configPath) : null;
+  const slots = loadedMatrix
+    ? loadedMatrix.slots.filter((s) => s.harness_adapter !== 'manual-import')
     : [
         {
           slot_id: 'doctor-claude-code',
@@ -304,13 +318,72 @@ async function handleDoctor(parsed: ParsedCliArgs): Promise<void> {
           skill_mode: 'pure_mcp' as const,
           cache_mode: 'cold-live' as const,
         },
+        {
+          slot_id: 'doctor-hermes',
+          harness_adapter: 'hermes' as const,
+          model_id: 'default',
+          provider_name: 'custom',
+          api_key_env: 'DOCTOR',
+          provider_trust: 'direct_official' as const,
+          skill_mode: 'pure_mcp' as const,
+          cache_mode: 'cold-live' as const,
+        },
+        {
+          slot_id: 'doctor-dsh-a',
+          harness_adapter: 'dsh' as const,
+          provider_name: 'deepseek-official',
+          model_id: 'deepseek-flash',
+          api_key_env: 'DOCTOR',
+          provider_trust: 'direct_official' as const,
+          skill_mode: 'pure_mcp' as const,
+          cache_mode: 'cold-live' as const,
+        },
+        {
+          slot_id: 'doctor-dsh-b',
+          harness_adapter: 'dsh' as const,
+          provider_name: 'deepseek-official',
+          model_id: 'deepseek-flash',
+          api_key_env: 'DOCTOR',
+          provider_trust: 'direct_official' as const,
+          skill_mode: 'mcp_skill' as const,
+          cache_mode: 'warm-live' as const,
+        },
       ];
 
-  const { env: evalEnv } = loadEvalEnv(dataDir);
+  if (
+    loadedMatrix &&
+    !slots.some((s) => s.harness_adapter === 'dsh') &&
+    judgeMatrixUsesDshCli({
+      judgeConfig: loadedMatrix.judge,
+      providers: loadedMatrix.providers,
+      evalEnv,
+    })
+  ) {
+    slots.push({
+      slot_id: 'doctor-dsh-judge-transport',
+      harness_adapter: 'dsh',
+      provider_name: 'deepseek-official',
+      model_id: 'deepseek-flash',
+      api_key_env: 'DOCTOR',
+      provider_trust: 'direct_official',
+      skill_mode: 'pure_mcp',
+      cache_mode: 'warm-live',
+    });
+  }
+
+  const needsDshJudgeCheck =
+    Boolean(loadedMatrix) &&
+    judgeMatrixUsesDshCli({
+      judgeConfig: loadedMatrix!.judge,
+      providers: loadedMatrix!.providers,
+      evalEnv,
+    });
+
   const { reports, blockedSlots } = await runContractSentinelForSlots({
     slots,
     adapters,
     dataDir,
+    providers: loadedMatrix?.providers,
     evalEnv,
     forceVerify,
   });
@@ -326,7 +399,27 @@ async function handleDoctor(parsed: ParsedCliArgs): Promise<void> {
   for (const b of blockedSlots) {
     console.warn(`[doctor] blocked slot ${b.slot.slot_id}: ${b.reason}`);
   }
-  if (reports.some((r) => r.status === 'drift_failed')) {
+  let judgeTransportFailed = false;
+  if (needsDshJudgeCheck) {
+    const judgeTransport = new DshJudgeTransport({
+      baseEnv: { ...process.env, ...evalEnv },
+    });
+    try {
+      const check = await judgeTransport.verifyContract();
+      console.log(
+        `[doctor] dsh-cli judge transport: ok=${check.ok} (${check.checks.map((c) => `${c.name}=${c.ok}`).join(', ')})`,
+      );
+      if (!check.ok) {
+        judgeTransportFailed = true;
+        for (const c of check.checks.filter((item) => !item.ok)) {
+          console.error(`  - ${c.name}: ${c.detail}`);
+        }
+      }
+    } finally {
+      await judgeTransport.close();
+    }
+  }
+  if (judgeTransportFailed || reports.some((r) => r.status === 'drift_failed')) {
     process.exitCode = 1;
   }
 }

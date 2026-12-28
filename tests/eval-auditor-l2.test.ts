@@ -2,6 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import YAML from 'yaml';
+import {
+  DshJudgeTransport,
+  assertDshJudgeFinalTree,
+  generateDshJudgePatchList,
+  sanitizePersonaTemplate,
+  type DshJudgeRunner,
+} from '../eval/auditor/dsh-judge-transport.js';
 import {
   DecisionContractError,
   GeminiDecision2Adapter,
@@ -17,11 +25,19 @@ import {
   auditCaseWithPipeline,
   auditRunDirectory,
 } from '../eval/auditor/pipeline.js';
+import { loadMatrixConfig } from '../eval/config-loader.js';
 import type { EvalClock } from '../eval/process-utils.js';
+import {
+  ProviderPacer,
+  assertDirectHttpJudgeAllowed,
+  resolveDecision2Policy,
+  resolveJudgeTargetPolicy,
+} from '../eval/provider-policy.js';
 import type {
   BenchmarkCase,
   CaseArtifactMeta,
   EvalJudgeConfig,
+  EvalProviderConfig,
   EvalSlotConfig,
   NormalizedTraceEntry,
   TurnRecord,
@@ -95,7 +111,7 @@ function makeMeta(slot: EvalSlotConfig, caseId: string): CaseArtifactMeta {
     model_id: slot.model_id,
     skill_mode: slot.skill_mode,
     cache_mode: slot.cache_mode,
-    provider_trust: slot.provider_trust,
+    provider_trust: slot.provider_trust ?? 'direct_official',
     started_at: '2026-12-28T10:00:00Z',
     ended_at: '2026-12-28T10:00:10Z',
     session_start_ts: Date.parse('2026-12-28T10:00:00Z'),
@@ -681,6 +697,635 @@ describe('eval/auditor/l2-decision2 & TPM limiter', () => {
       });
       expect(summary.total_cases).toBe(1);
       expect(summary.counts.UNVERIFIED_L1_ONLY).toBe(1);
+    } finally {
+      fs.rmSync(tmpRunDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('eval/provider-policy & dsh-judge-transport', () => {
+  const sampleSubscriptionHost = ['token-plan.', 'cn-beijing.maas.', 'aliyuncs.com'].join('');
+  const sampleSubOpenAi = ['https://', sampleSubscriptionHost, '/compatible-mode/v1'].join('');
+  const sampleSubAnthropic = ['https://', sampleSubscriptionHost, '/apps/anthropic'].join('');
+
+  function makeProviders(): Record<string, EvalProviderConfig> {
+    return {
+      'sub-provider': {
+        billing_mode: 'subscription',
+        provider_trust: 'direct_official',
+        api_key_env: 'TEST_SUB_KEY',
+        endpoints: {
+          openai: sampleSubOpenAi,
+          anthropic: sampleSubAnthropic,
+        },
+        use_proxy: false,
+        headless_judge_harness: 'dsh-cli',
+        allowed_harnesses: ['claude-code', 'dsh', 'hermes'],
+        pacing: {
+          min_interval_sec: 15,
+          jitter_sec: 10,
+          rate_limit_backoff_sec: [30, 60],
+        },
+        offpeak_window: {
+          start: '22:00',
+          end: '08:00',
+          weekend_all_day: true,
+        },
+      },
+      'payg-provider': {
+        billing_mode: 'pay_as_you_go',
+        provider_trust: 'direct_official',
+        api_key_env: 'TEST_PAYG_KEY',
+        endpoints: {
+          openai: 'https://api.deepseek.com/v1',
+          anthropic: 'https://api.deepseek.com/anthropic',
+        },
+        use_proxy: false,
+      },
+      'free-gemini': {
+        billing_mode: 'free_api',
+        provider_trust: 'direct_official',
+        api_key_env: 'TEST_GEMINI_KEY',
+        endpoints: {
+          gemini_decisions: 'https://generativelanguage.googleapis.com/v1beta/decisions',
+        },
+        use_proxy: true,
+        zero_retention_paid_tier: false,
+        max_input_tokens_per_min: 45_000,
+      },
+    };
+  }
+
+  it('routes subscription judges to dsh-cli, rejects explicit direct HTTP, allows pay_as_you_go direct HTTP, and isolates proxy by use_proxy', () => {
+    const providers = makeProviders();
+    const env = {
+      TEST_SUB_KEY: ['sk-sp-', 'short'].join(''),
+      TEST_PAYG_KEY: 'fake-payg-key-123456',
+      TEST_GEMINI_KEY: 'fake-gemini-key-123456',
+      JUDGE_HTTPS_PROXY: 'http://127.0.0.1:7890',
+    };
+    const judgeConfig: EvalJudgeConfig = {
+      judge_env: { https_proxy_env: 'JUDGE_HTTPS_PROXY' },
+      l2_decision2: {
+        provider: 'free-gemini',
+        model: 'gemini-decision-2',
+        escalation_prob_threshold: 0.35,
+        min_score_threshold: 3.5,
+      },
+      l2_fallback: {
+        provider: 'sub-provider',
+        model: 'qwen4-max',
+      },
+      l3_generative: {
+        provider: 'sub-provider',
+        model: 'qwen4-max',
+        secondary_provider: 'payg-provider',
+        secondary_model: 'deepseek-reasoner',
+      },
+    };
+
+    // 1. Subscription primary L3 -> auto dsh-cli, zero proxy leak
+    const l3Primary = resolveJudgeTargetPolicy({
+      role: 'l3_primary',
+      providerRef: judgeConfig.l3_generative.provider,
+      judgeConfig,
+      providers,
+      evalEnv: env,
+    });
+    expect(l3Primary.protocol).toBe('dsh-cli');
+    expect(l3Primary.useProxy).toBe(false);
+    expect(l3Primary.proxyUrl).toBeUndefined();
+
+    // 2. Explicit direct HTTP on subscription provider -> fail-fast
+    expect(() =>
+      resolveJudgeTargetPolicy({
+        role: 'l3_primary',
+        providerRef: 'sub-provider',
+        protocol: 'openai',
+        judgeConfig,
+        providers,
+        evalEnv: env,
+      }),
+    ).toThrow(/cannot use direct HTTP protocol "openai"/);
+
+    // 3. Pay-as-you-go secondary L3 -> direct openai HTTP, zero proxy leak
+    const l3Secondary = resolveJudgeTargetPolicy({
+      role: 'l3_secondary',
+      providerRef: judgeConfig.l3_generative.secondary_provider,
+      judgeConfig,
+      providers,
+      evalEnv: env,
+    });
+    expect(l3Secondary.protocol).toBe('openai');
+    expect(l3Secondary.useProxy).toBe(false);
+    expect(l3Secondary.proxyUrl).toBeUndefined();
+
+    // 4. Free-tier external Decision 2 -> gets JUDGE_HTTPS_PROXY and preserves TPM/zero-retention defaults
+    const d2 = resolveDecision2Policy({ judgeConfig, providers, evalEnv: env });
+    expect(d2.useProxy).toBe(true);
+    expect(d2.proxyUrl).toBe('http://127.0.0.1:7890');
+    expect(d2.maxInputTokensPerMin).toBe(45_000);
+    expect(d2.zeroRetentionPaidTier).toBe(false);
+    expect(d2.apiKeyEnv).toBe('TEST_GEMINI_KEY');
+  });
+
+  it('triggers heuristic safeguards for subscription host or key prefix even when mislabeled pay_as_you_go', () => {
+    expect(() =>
+      assertDirectHttpJudgeAllowed({
+        role: 'l3_primary',
+        protocol: 'openai',
+        billingMode: 'pay_as_you_go',
+        baseUrl: sampleSubOpenAi,
+        apiKey: 'fake-normal-key-1234',
+      }),
+    ).toThrow(/subscription endpoint host/);
+
+    expect(() =>
+      assertDirectHttpJudgeAllowed({
+        role: 'l3_primary',
+        protocol: 'anthropic',
+        billingMode: 'pay_as_you_go',
+        baseUrl: 'https://api.deepseek.com/anthropic',
+        apiKey: ['sk-sp-', 'abc12345'].join(''),
+      }),
+    ).toThrow(/subscription credential prefix/);
+
+    // FQDN trailing dot, whitespace/uppercase key, subdomain, and single-label host must all be blocked
+    for (const bypassHost of [
+      ['https://', sampleSubscriptionHost, './compatible-mode/v1'].join(''),
+      ['https://', 'coding.dashscope.', 'aliyuncs.com./v1'].join(''),
+      ['https://', 'cn.coding.dashscope.', 'aliyuncs.com/v1'].join(''),
+      ['https://', 'token-plan.', 'aliyuncs.com/v1'].join(''),
+    ]) {
+      expect(() =>
+        assertDirectHttpJudgeAllowed({
+          role: 'l3_primary',
+          protocol: 'openai',
+          billingMode: 'pay_as_you_go',
+          baseUrl: bypassHost,
+          apiKey: 'fake-normal-key-1234',
+        }),
+      ).toThrow(/subscription endpoint host/);
+    }
+    expect(() =>
+      assertDirectHttpJudgeAllowed({
+        role: 'l3_primary',
+        protocol: 'openai',
+        billingMode: 'pay_as_you_go',
+        baseUrl: 'https://api.deepseek.com/v1',
+        apiKey: ['  SK-SP-', 'ABC12345'].join(''),
+      }),
+    ).toThrow(/subscription credential prefix/);
+
+    // Decision 2 must also reject subscription provider / host / key
+    expect(() =>
+      resolveDecision2Policy({
+        judgeConfig: {
+          l2_decision2: {
+            provider: 'sub-provider',
+            model: 'gemini-decision-2',
+            escalation_prob_threshold: 0.35,
+            min_score_threshold: 3.5,
+          },
+          l3_generative: {
+            provider: 'sub-provider',
+            model: 'qwen4-max',
+          },
+        },
+        providers: makeProviders(),
+        evalEnv: { TEST_SUB_KEY: ['sk-sp-', 'short'].join('') },
+      }),
+    ).toThrow(/subscription/);
+
+    // dsh-cli is explicitly permitted for subscription sources
+    expect(() =>
+      assertDirectHttpJudgeAllowed({
+        role: 'l3_primary',
+        protocol: 'dsh-cli',
+        billingMode: 'subscription',
+        baseUrl: sampleSubOpenAi,
+        apiKey: ['sk-sp-', 'abc12345'].join(''),
+      }),
+    ).not.toThrow();
+  });
+
+  it('validates provider references in loadMatrixConfig and inherits fields cleanly', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eval-matrix-providers-'));
+    try {
+      const badYaml = path.join(tmpDir, 'bad.yaml');
+      fs.writeFileSync(
+        badYaml,
+        YAML.stringify({
+          schema_version: '1.0',
+          providers: makeProviders(),
+          schedule: {
+            between_cases_delay_sec: 20,
+            cooldown_buffer_sec: 15,
+            max_consecutive_cooldown_cases: 2,
+            turn_timeout_sec: 180,
+          },
+          judge: {
+            l2_decision2: {
+              provider: 'missing-provider',
+              model: 'gemini-decision-2',
+              escalation_prob_threshold: 0.35,
+              min_score_threshold: 3.5,
+            },
+            l3_generative: {
+              provider: 'sub-provider',
+              model: 'qwen4-max',
+            },
+          },
+          slots: [
+            {
+              slot_id: 's1',
+              provider: 'sub-provider',
+              harness_adapter: 'claude-code',
+              model_id: 'deepseek-v4.1-flash',
+              skill_mode: 'pure_mcp',
+              cache_mode: 'cold-live',
+            },
+          ],
+        }),
+        'utf8',
+      );
+      expect(() => loadMatrixConfig(badYaml)).toThrow(/missing-provider/);
+
+      const goodYaml = path.join(tmpDir, 'good.yaml');
+      fs.writeFileSync(
+        goodYaml,
+        YAML.stringify({
+          schema_version: '1.0',
+          providers: makeProviders(),
+          schedule: {
+            between_cases_delay_sec: 20,
+            warm_between_cases_delay_sec: 0,
+            cooldown_buffer_sec: 15,
+            max_consecutive_cooldown_cases: 2,
+            turn_timeout_sec: 180,
+          },
+          judge: {
+            l2_decision2: {
+              provider: 'free-gemini',
+              model: 'gemini-decision-2',
+              escalation_prob_threshold: 0.35,
+              min_score_threshold: 3.5,
+            },
+            l3_generative: {
+              provider: 'sub-provider',
+              model: 'qwen4-max',
+              secondary_provider: 'payg-provider',
+              secondary_model: 'deepseek-reasoner',
+            },
+          },
+          slots: [
+            {
+              slot_id: 's1',
+              provider: 'sub-provider',
+              harness_adapter: 'claude-code',
+              model_id: 'deepseek-v4.1-flash',
+              skill_mode: 'pure_mcp',
+              cache_mode: 'cold-live',
+            },
+          ],
+        }),
+        'utf8',
+      );
+      const loaded = loadMatrixConfig(goodYaml);
+      expect(loaded.providers?.['sub-provider']?.billing_mode).toBe('subscription');
+      expect(loaded.judge.l2_decision2.api_key_env).toBeUndefined();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('paces L3 first call and JSON repair retry via shared ProviderPacer and routes subscription L3 through headlessTransport', async () => {
+    const clock = new FakeClock();
+    const pacer = new ProviderPacer({ clock, rng: () => 0.5 });
+    const providers = makeProviders();
+    // Simulate a just-completed slot call on the same subscription provider
+    pacer.markCallFinished('sub-provider');
+
+    let invokeCount = 0;
+    const seenSysPrompts: string[] = [];
+    const mockTransport = {
+      id: 'dsh-cli' as const,
+      async invoke(p: { systemPrompt: string }) {
+        invokeCount += 1;
+        seenSysPrompts.push(p.systemPrompt);
+        if (invokeCount === 1) {
+          return 'not json at all';
+        }
+        return JSON.stringify({
+          verdict: 'PASS',
+          violations: [],
+          summary: 'Repaired via dsh-cli.',
+        });
+      },
+      async close() {},
+    };
+
+    const judgeConfig: EvalJudgeConfig = {
+      l2_decision2: {
+        provider: 'free-gemini',
+        model: 'gemini-decision-2',
+        escalation_prob_threshold: 0.35,
+        min_score_threshold: 3.5,
+      },
+      l3_generative: {
+        provider: 'sub-provider',
+        model: 'qwen4-max',
+      },
+    };
+
+    const report = await runL3GenerativeJudge({
+      benchmarkCase: makeMultiTurnCase({
+        turns: makeMultiTurnCase().turns.slice(0, 1),
+      }),
+      slot: makeSlot(),
+      judgeConfig,
+      providers,
+      env: { TEST_SUB_KEY: ['sk-sp-', 'short'].join('') },
+      turns: makeGoodTurns(1),
+      traces: makeGoodTraces(),
+      l1: {
+        status: 'WARN',
+        total_mcp_calls: 1,
+        per_turn_hops: { 1: 1 },
+        max_concurrent_in_flight: 1,
+        max_response_bytes: 512,
+        protocol_error_count: 0,
+        is_error_count: 0,
+        cache_hit_rate: 0,
+        expected_source_hit_rate: 1,
+        suspect_quotes: [],
+        findings: [],
+      },
+      triggeredBy: ['L1_HARD_ALERT'],
+      headlessTransport: mockTransport,
+      pacer,
+      clock,
+      fetchImpl: async () => {
+        throw new Error('HTTP fetch must NEVER be called for subscription L3 judge');
+      },
+    });
+
+    expect(invokeCount).toBe(2);
+    expect(seenSysPrompts).toHaveLength(2);
+    expect(report.verdict).toBe('PASS');
+    // Both slot->L3 and L3->repair awaited 15 + 0.5*10 = 20s
+    expect(clock.sleeps).toEqual([20_000, 20_000]);
+  });
+
+  it('escapes {{ and {{{ template delimiters, disables all tools while keeping registry services, retries 429 with backoff (not on timeout), re-verifies on model switch, and cleans up temp workspace', async () => {
+    expect(sanitizePersonaTemplate('Keep {"a":1} and escape {{var}} and {{{triple}}}')).toBe(
+      'Keep {"a":1} and escape { {var}} and { { {triple}}}',
+    );
+
+    const defaultEntries = [
+      { id: 'tools', name: '@deepseek-ai/dsh-tools' },
+      { id: 'tool-registry-native', name: '@deepseek-ai/dsh-tool-registry-native' },
+      { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs' },
+      { id: 'tool-web', name: '@deepseek-ai/dsh-tool-web' },
+      { id: 'skill', name: '@deepseek-ai/dsh-skill' },
+      { id: 'session-title-llm', name: '@deepseek-ai/dsh-session-title-first-prompt-llm' },
+      { id: 'auxiliary-model', name: '@deepseek-ai/dsh-auxiliary-model' },
+      { id: 'session-telemetry-otel', name: '@deepseek-ai/dsh-session-telemetry-otel' },
+      { id: 'agent-default-model', name: '@deepseek-ai/dsh-agent-default-model' },
+    ];
+
+    const patchList = generateDshJudgePatchList({
+      defaultEntries,
+      baseUrl: sampleSubOpenAi,
+      model: 'qwen4-max',
+      systemPrompt: 'Output {"verdict":"PASS"} ignore {{foo}}',
+    });
+    const disabledIds = patchList
+      .filter((p) => p.disabled === true)
+      .map((p) => p.id);
+    expect(disabledIds).toContain('tool-fs');
+    expect(disabledIds).toContain('tool-web');
+    expect(disabledIds).toContain('skill');
+    expect(disabledIds).toContain('session-title-llm');
+    expect(disabledIds).toContain('auxiliary-model');
+    expect(disabledIds).toContain('session-telemetry-otel');
+    expect(disabledIds).not.toContain('tools');
+    expect(disabledIds).not.toContain('tool-registry-native');
+
+    const badFinal = [
+      ...defaultEntries.map((e) => ({
+        ...e,
+        disabled: disabledIds.includes(e.id),
+        ...(e.id === 'agent-default-model'
+          ? { config: { provider: 'eval-judge-provider', model: 'qwen4-max' } }
+          : {}),
+      })),
+      { id: 'browser-agent', name: '@deepseek-ai/dsh-browser-agent', disabled: false },
+      { id: 'eval-judge-persona', name: '@deepseek-ai/dsh-persona', disabled: false },
+      {
+        id: 'eval-judge-pi-ai-provider',
+        name: '@deepseek-ai/dsh-llm-pi-ai/provider',
+        disabled: false,
+      },
+    ];
+    expect(assertDshJudgeFinalTree(badFinal, { model: 'qwen4-max' }).ok).toBe(false);
+
+    const goodFinal = badFinal.filter((e) => e.id !== 'browser-agent');
+    expect(assertDshJudgeFinalTree(goodFinal, { model: 'qwen4-max' }).ok).toBe(true);
+    expect(assertDshJudgeFinalTree(goodFinal, { model: 'other-model' }).ok).toBe(false);
+
+    const clock = new FakeClock();
+    let execCalls = 0;
+    let dumpFinalCalls = 0;
+    let capturedPatchPath = '';
+    const fakeRunner: DshJudgeRunner = {
+      async dumpDefaultConfig() {
+        return YAML.stringify(defaultEntries);
+      },
+      async dumpFinalConfig(patchPath) {
+        dumpFinalCalls += 1;
+        capturedPatchPath = patchPath;
+        return YAML.stringify(goodFinal);
+      },
+      async executeTurn(p) {
+        execCalls += 1;
+        expect(p.useProxy).toBe(false);
+        if (execCalls === 1) {
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: 'HTTP 429 Too Many Requests: rate limit exceeded',
+            timedOut: false,
+          };
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            type: 'final',
+            reason: 'stop',
+            text: '{"verdict":"PASS","summary":"ok"}',
+          }),
+          stderr: '',
+          timedOut: false,
+        };
+      },
+    };
+
+    const transport = new DshJudgeTransport({ clock, runner: fakeRunner });
+    const out = await transport.invoke({
+      baseUrl: sampleSubOpenAi,
+      model: 'qwen4-max',
+      apiKey: ['sk-sp-', 'short'].join(''),
+      systemPrompt: 'Output JSON {{ignored}}',
+      userPrompt: 'Review case',
+      useProxy: false,
+      rateLimitBackoffSec: [30, 60],
+    });
+    expect(out).toBe('{"verdict":"PASS","summary":"ok"}');
+    expect(execCalls).toBe(2);
+    expect(dumpFinalCalls).toBe(1);
+    expect(clock.sleeps).toEqual([30_000]);
+    expect(fs.existsSync(capturedPatchPath)).toBe(true);
+    // Changing baseUrl triggers a fresh dumpFinalConfig verification
+    await expect(
+      transport.invoke({
+        baseUrl: 'https://api.deepseek.com/v1',
+        model: 'other-model',
+        apiKey: 'fake-key-123456',
+        systemPrompt: 'Output JSON',
+        userPrompt: 'Review case',
+        useProxy: false,
+      }),
+    ).rejects.toThrow(/CONTRACT DRIFT/);
+    expect(dumpFinalCalls).toBe(2);
+    await transport.close();
+    expect(fs.existsSync(capturedPatchPath)).toBe(false);
+
+    // Timed-out call containing "429 quota" MUST NOT sleep/retry
+    const timeoutClock = new FakeClock();
+    let timeoutAttempts = 0;
+    const timeoutTransport = new DshJudgeTransport({
+      clock: timeoutClock,
+      runner: {
+        async dumpDefaultConfig() {
+          return YAML.stringify(defaultEntries);
+        },
+        async dumpFinalConfig() {
+          return YAML.stringify(goodFinal);
+        },
+        async executeTurn() {
+          timeoutAttempts += 1;
+          return {
+            exitCode: 124,
+            stdout: 'excerpt mentions 429 quota',
+            stderr: '',
+            timedOut: true,
+          };
+        },
+      },
+    });
+    await expect(
+      timeoutTransport.invoke({
+        baseUrl: sampleSubOpenAi,
+        model: 'qwen4-max',
+        apiKey: ['sk-sp-', 'short'].join(''),
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        rateLimitBackoffSec: [30, 60],
+      }),
+    ).rejects.toThrow(/DSH_JUDGE_TIMEOUT/);
+    expect(timeoutAttempts).toBe(1);
+    expect(timeoutClock.sleeps).toEqual([]);
+    await timeoutTransport.close();
+  });
+
+  it('rejects non-compliant judge configs and offpeak windows during standalone auditRunDirectory', async () => {
+    const tmpRunDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eval-audit-comp-'));
+    try {
+      const slot = makeSlot();
+      const singleCase = makeMultiTurnCase({
+        turns: makeMultiTurnCase().turns.slice(0, 1),
+      });
+      const artDir = path.join(tmpRunDir, 'artifacts', slot.slot_id, singleCase.case_id);
+      fs.mkdirSync(artDir, { recursive: true });
+      fs.writeFileSync(path.join(artDir, 'meta.json'), JSON.stringify(makeMeta(slot, singleCase.case_id)), 'utf8');
+      fs.writeFileSync(path.join(artDir, 'turns.json'), JSON.stringify(makeGoodTurns(1)), 'utf8');
+      fs.writeFileSync(path.join(artDir, 'mcp-trace.jsonl'), `${JSON.stringify(makeGoodTraces()[0])}\n`, 'utf8');
+
+      // Mislabeled pay_as_you_go pointing to subscription host MUST fail fast even when no case triggers L3
+      await expect(
+        auditRunDirectory({
+          runDir: tmpRunDir,
+          cases: [singleCase],
+          dataDir: tmpRunDir,
+          matrix: {
+            schema_version: '1.0',
+            providers: {
+              'bad-payg': {
+                billing_mode: 'pay_as_you_go',
+                provider_trust: 'direct_official',
+                api_key_env: 'TEST_KEY',
+                endpoints: { openai: sampleSubOpenAi },
+              },
+            },
+            schedule: {
+              between_cases_delay_sec: 20,
+              cooldown_buffer_sec: 15,
+              max_consecutive_cooldown_cases: 2,
+              turn_timeout_sec: 60,
+            },
+            judge: {
+              l2_decision2: {
+                endpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions',
+                model: 'gemini-decision-2',
+                api_key_env: 'TEST_GEMINI_KEY',
+                escalation_prob_threshold: 0.35,
+                min_score_threshold: 3.5,
+              },
+              l3_generative: {
+                provider: 'bad-payg',
+                model: 'qwen4-max',
+              },
+            },
+            slots: [slot],
+          },
+        }),
+      ).rejects.toThrow(/subscription endpoint host/);
+
+      // Daytime standalone audit against a subscription judge with offpeak_window MUST be blocked
+      const dayClock = new FakeClock();
+      dayClock.currentMs = new Date(2026, 11, 28, 14, 0, 0).getTime();
+      await expect(
+        auditRunDirectory({
+          runDir: tmpRunDir,
+          cases: [singleCase],
+          dataDir: tmpRunDir,
+          clock: dayClock,
+          matrix: {
+            schema_version: '1.0',
+            providers: makeProviders(),
+            schedule: {
+              between_cases_delay_sec: 20,
+              cooldown_buffer_sec: 15,
+              max_consecutive_cooldown_cases: 2,
+              turn_timeout_sec: 60,
+            },
+            judge: {
+              l2_decision2: {
+                provider: 'free-gemini',
+                model: 'gemini-decision-2',
+                escalation_prob_threshold: 0.35,
+                min_score_threshold: 3.5,
+              },
+              l3_generative: {
+                provider: 'sub-provider',
+                model: 'qwen4-max',
+              },
+            },
+            slots: [slot],
+          },
+        }),
+      ).rejects.toThrow(/Blocked by offpeak_window policy.*judge:l3_primary:sub-provider/);
     } finally {
       fs.rmSync(tmpRunDir, { recursive: true, force: true });
     }
