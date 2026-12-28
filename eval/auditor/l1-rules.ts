@@ -281,7 +281,9 @@ export interface RunL1AuditParams {
 
 export function runL1Audit(params: RunL1AuditParams): L1Report {
   const { benchmarkCase, slot, meta, traces, turns } = params;
-  const sortedTraces = [...traces].sort((a, b) => a.seq - b.seq);
+  const sortedTraces = traces
+    .filter((tr) => tr.tool_name !== '__turn_timeout__')
+    .sort((a, b) => a.turn_index - b.turn_index || a.seq - b.seq);
   const findings: L1Finding[] = [];
   const suspectQuotes: L1Report['suspect_quotes'] = [];
 

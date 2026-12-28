@@ -1,28 +1,34 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { ClaudeCodeAdapter } from './adapters/claude-code.js';
 import {
   importManualCase,
   markManualCursor,
 } from './adapters/manual-import.js';
-import { runL1Audit, synthesizeOverallStatus } from './auditor/l1-rules.js';
+import type { HarnessAdapter } from './adapters/types.js';
+import { auditRunDirectory } from './auditor/pipeline.js';
 import {
   buildRunSummary,
   renderDesensitizedMilestoneSummary,
-  writeRunReports,
 } from './auditor/report.js';
 import {
   assertOutsideGitWorktree,
   loadBenchmarkCases,
+  loadEvalEnv,
   loadMatrixConfig,
+  resolveEvalDataDir,
 } from './config-loader.js';
+import { runEvalMatrix } from './runner.js';
+import { runContractSentinelForSlots } from './sentinel.js';
 import type {
   BenchmarkCase,
-  CaseArtifactMeta,
   CaseAuditVerdict,
-  EvalSlotConfig,
-  NormalizedTraceEntry,
-  TurnRecord,
+  HarnessAdapterId,
 } from './types.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
 
 interface ParsedCliArgs {
   command: string;
@@ -65,11 +71,33 @@ function getFlag(parsed: ParsedCliArgs, name: string): string | undefined {
   return parsed.flags.get(name)?.[0];
 }
 
-function readJsonLines<T>(filePath: string): T[] {
-  if (!fs.existsSync(filePath)) return [];
-  const raw = fs.readFileSync(filePath, 'utf8').trim();
-  if (!raw) return [];
-  return raw.split(/\r?\n/).map((line) => JSON.parse(line) as T);
+function getCsvFlag(parsed: ParsedCliArgs, name: string): string[] | undefined {
+  const vals = parsed.flags.get(name);
+  if (!vals || vals.length === 0) return undefined;
+  return vals
+    .flatMap((v) => v.split(','))
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function createDefaultAdapters(): Map<HarnessAdapterId, HarnessAdapter> {
+  const map = new Map<HarnessAdapterId, HarnessAdapter>();
+  const cc = new ClaudeCodeAdapter();
+  map.set(cc.id, cc);
+  return map;
+}
+
+function loadCombinedCases(parsed: ParsedCliArgs): BenchmarkCase[] {
+  const casesPath = getFlag(parsed, 'cases');
+  if (!casesPath) {
+    throw new Error('Missing required --cases <cases.json> option.');
+  }
+  const cases: BenchmarkCase[] = [...loadBenchmarkCases(casesPath)];
+  const privateCasesPath = getFlag(parsed, 'private-cases');
+  if (privateCasesPath) {
+    cases.push(...loadBenchmarkCases(privateCasesPath, { markPrivate: true }));
+  }
+  return cases;
 }
 
 function handleImportManual(parsed: ParsedCliArgs): void {
@@ -124,12 +152,24 @@ function handleImportManual(parsed: ParsedCliArgs): void {
   }
 
   const rawSkillMode = getFlag(parsed, 'skill-mode');
-  if (rawSkillMode && rawSkillMode !== 'pure_mcp' && rawSkillMode !== 'mcp_skill') {
-    throw new Error(`Invalid --skill-mode "${rawSkillMode}". Expected "pure_mcp" or "mcp_skill".`);
+  if (
+    rawSkillMode &&
+    rawSkillMode !== 'pure_mcp' &&
+    rawSkillMode !== 'mcp_skill'
+  ) {
+    throw new Error(
+      `Invalid --skill-mode "${rawSkillMode}". Expected "pure_mcp" or "mcp_skill".`,
+    );
   }
   const rawCacheMode = getFlag(parsed, 'cache-mode');
-  if (rawCacheMode && rawCacheMode !== 'cold-live' && rawCacheMode !== 'warm-live') {
-    throw new Error(`Invalid --cache-mode "${rawCacheMode}". Expected "cold-live" or "warm-live".`);
+  if (
+    rawCacheMode &&
+    rawCacheMode !== 'cold-live' &&
+    rawCacheMode !== 'warm-live'
+  ) {
+    throw new Error(
+      `Invalid --cache-mode "${rawCacheMode}". Expected "cold-live" or "warm-live".`,
+    );
   }
 
   const res = importManualCase({
@@ -138,8 +178,10 @@ function handleImportManual(parsed: ParsedCliArgs): void {
     outRunDir,
     slotId: getFlag(parsed, 'slot-id'),
     modelId: getFlag(parsed, 'model'),
-    skillMode: (rawSkillMode as 'pure_mcp' | 'mcp_skill' | undefined) ?? 'pure_mcp',
-    cacheMode: (rawCacheMode as 'cold-live' | 'warm-live' | undefined) ?? 'cold-live',
+    skillMode:
+      (rawSkillMode as 'pure_mcp' | 'mcp_skill' | undefined) ?? 'pure_mcp',
+    cacheMode:
+      (rawCacheMode as 'cold-live' | 'warm-live' | undefined) ?? 'cold-live',
     traceFile,
     dataDir,
     allowGitWorkdir,
@@ -150,113 +192,143 @@ function handleImportManual(parsed: ParsedCliArgs): void {
   );
 }
 
-function handleAudit(parsed: ParsedCliArgs): void {
+async function handleAudit(parsed: ParsedCliArgs): Promise<void> {
   const runDir = getFlag(parsed, 'run-dir');
-  const casesPath = getFlag(parsed, 'cases');
-  if (!runDir || !casesPath) {
+  if (!runDir) {
     throw new Error('audit requires --run-dir <dir> and --cases <cases.json>');
   }
 
   const allowGitWorkdir = parsed.booleans.has('allow-git-workdir');
   assertOutsideGitWorktree(runDir, { allowGitWorkdir });
 
-  const cases: BenchmarkCase[] = [...loadBenchmarkCases(casesPath)];
-  const privateCasesPath = getFlag(parsed, 'private-cases');
-  if (privateCasesPath) {
-    cases.push(...loadBenchmarkCases(privateCasesPath, { markPrivate: true }));
-  }
-  const caseById = new Map(cases.map((c) => [c.case_id, c]));
-
+  const cases = loadCombinedCases(parsed);
   const configPath = getFlag(parsed, 'config');
   const matrix = configPath ? loadMatrixConfig(configPath) : null;
-  const slotById = new Map<string, EvalSlotConfig>(
-    (matrix?.slots ?? []).map((s) => [s.slot_id, s]),
-  );
+  const sampleRateStr = getFlag(parsed, 'l3-sample-rate');
+  const l3SampleRate = sampleRateStr ? Number.parseFloat(sampleRateStr) : 0;
 
-  const artifactsRoot = path.join(path.resolve(runDir), 'artifacts');
-  if (!fs.existsSync(artifactsRoot)) {
-    throw new Error(`No artifacts directory found under ${runDir}`);
-  }
+  const { summary } = await auditRunDirectory({
+    runDir,
+    cases,
+    matrix,
+    dataDir: getFlag(parsed, 'data-dir'),
+    allowL2Fallback: parsed.booleans.has('allow-l2-fallback'),
+    allowFreeTierPrivateL2: parsed.booleans.has('allow-free-tier-private-l2'),
+    l3SampleRate: Number.isFinite(l3SampleRate) ? l3SampleRate : 0,
+    reAudit: parsed.booleans.has('re-audit'),
+  });
 
-  const verdicts: CaseAuditVerdict[] = [];
-  for (const slotDirEntry of fs.readdirSync(artifactsRoot, {
-    withFileTypes: true,
-  })) {
-    if (!slotDirEntry.isDirectory()) continue;
-    const slotId = slotDirEntry.name;
-    const slotDir = path.join(artifactsRoot, slotId);
-
-    for (const caseDirEntry of fs.readdirSync(slotDir, {
-      withFileTypes: true,
-    })) {
-      if (!caseDirEntry.isDirectory()) continue;
-      const caseId = caseDirEntry.name;
-      const caseDir = path.join(slotDir, caseId);
-
-      const benchmarkCase = caseById.get(caseId);
-      if (!benchmarkCase) {
-        throw new Error(
-          `Artifact case "${caseId}" not found in provided --cases / --private-cases`,
-        );
-      }
-
-      const meta = JSON.parse(
-        fs.readFileSync(path.join(caseDir, 'meta.json'), 'utf8'),
-      ) as CaseArtifactMeta;
-      const turns = JSON.parse(
-        fs.readFileSync(path.join(caseDir, 'turns.json'), 'utf8'),
-      ) as TurnRecord[];
-      const traces = readJsonLines<NormalizedTraceEntry>(
-        path.join(caseDir, 'mcp-trace.jsonl'),
-      );
-
-      const slot: EvalSlotConfig = slotById.get(slotId) ?? {
-        slot_id: slotId,
-        harness_adapter: meta.harness_adapter,
-        model_id: meta.model_id,
-        api_key_env: 'MANUAL',
-        provider_trust: meta.provider_trust,
-        skill_mode: meta.skill_mode,
-        cache_mode: meta.cache_mode,
-      };
-
-      const l1 = runL1Audit({
-        benchmarkCase,
-        slot,
-        meta,
-        traces,
-        turns,
-      });
-
-      const overallStatus = synthesizeOverallStatus({
-        turns,
-        meta,
-        l1,
-      });
-
-      const verdict: CaseAuditVerdict = {
-        slot_id: slotId,
-        case_id: caseId,
-        provider_trust: meta.provider_trust,
-        cache_mode: meta.cache_mode,
-        overall_status: overallStatus,
-        l1,
-      };
-
-      fs.writeFileSync(
-        path.join(caseDir, 'verdict.json'),
-        JSON.stringify(verdict, null, 2),
-        'utf8',
-      );
-      verdicts.push(verdict);
-    }
-  }
-
-  const runId = path.basename(path.resolve(runDir));
-  const summary = writeRunReports(path.resolve(runDir), runId, verdicts);
   console.log(
     `Audited ${summary.total_cases} case(s) in ${runDir} (PASS=${summary.counts.PASS}, PASS_RECOVERY=${summary.counts.PASS_RECOVERY}, WARN=${summary.counts.WARN}, FAIL=${summary.counts.FAIL}, INFRA=${summary.counts.INFRA_ERROR}, UNVERIFIED_L1_ONLY=${summary.counts.UNVERIFIED_L1_ONLY})`,
   );
+}
+
+async function handleRun(parsed: ParsedCliArgs): Promise<void> {
+  const configPath = getFlag(parsed, 'config');
+  if (!configPath) {
+    throw new Error('run requires --config <matrix.yaml> and --cases <cases.json>');
+  }
+  const matrix = loadMatrixConfig(configPath);
+  const cases = loadCombinedCases(parsed);
+  const adapters = createDefaultAdapters();
+
+  const sampleRateStr = getFlag(parsed, 'l3-sample-rate');
+  const l3SampleRate = sampleRateStr ? Number.parseFloat(sampleRateStr) : 0;
+  const dataDir = getFlag(parsed, 'data-dir');
+
+  const result = await runEvalMatrix({
+    matrix,
+    cases,
+    adapters,
+    repoRoot: REPO_ROOT,
+    dataDir,
+    outDir: getFlag(parsed, 'out-dir'),
+    runId: getFlag(parsed, 'run-id'),
+    resumeRunId: getFlag(parsed, 'resume-run'),
+    allowFingerprintMismatch: parsed.booleans.has('allow-fingerprint-mismatch'),
+    allowStaleDist: parsed.booleans.has('allow-stale-dist'),
+    allowGitWorkdir: parsed.booleans.has('allow-git-workdir'),
+    slotIds: getCsvFlag(parsed, 'slots'),
+    caseIds: getCsvFlag(parsed, 'case-ids'),
+    canaryOnly: parsed.booleans.has('canary-only'),
+    warmFromPrevSlot: getFlag(parsed, 'warm-from-prev-slot'),
+    waitForWindow: parsed.booleans.has('wait-for-window'),
+    ignoreOffpeak: parsed.booleans.has('ignore-offpeak'),
+    noAudit: parsed.booleans.has('no-audit'),
+    keepSandbox: parsed.booleans.has('keep-sandbox'),
+    forceUnlock: parsed.booleans.has('force-unlock'),
+    skipContractSentinel: parsed.booleans.has('skip-contract-sentinel'),
+    dryRun: parsed.booleans.has('dry-run'),
+    onAuditRun: async ({ runDir }) => {
+      const { summary } = await auditRunDirectory({
+        runDir,
+        cases,
+        matrix,
+        dataDir,
+        allowL2Fallback: parsed.booleans.has('allow-l2-fallback'),
+        allowFreeTierPrivateL2: parsed.booleans.has('allow-free-tier-private-l2'),
+        l3SampleRate: Number.isFinite(l3SampleRate) ? l3SampleRate : 0,
+        reAudit: true,
+      });
+      console.log(
+        `[audit] Completed ${summary.total_cases} case(s): PASS=${summary.counts.PASS}, PASS_RECOVERY=${summary.counts.PASS_RECOVERY}, WARN=${summary.counts.WARN}, FAIL=${summary.counts.FAIL}, INFRA=${summary.counts.INFRA_ERROR}, UNVERIFIED_L1_ONLY=${summary.counts.UNVERIFIED_L1_ONLY}`,
+      );
+    },
+  });
+
+  console.log(
+    `[run] Finished run_id=${result.runId} (executed=${result.executedKeys.length}, skipped=${result.skippedKeys.length}, missing_warm_seed=${result.missingWarmSeedKeys.length}, paused=${result.paused}) -> ${result.runDir}`,
+  );
+  if (result.exitCode !== 0) {
+    process.exitCode = result.exitCode;
+  }
+}
+
+async function handleDoctor(parsed: ParsedCliArgs): Promise<void> {
+  const configPath = getFlag(parsed, 'config');
+  const dataDir = resolveEvalDataDir(getFlag(parsed, 'data-dir'));
+  const adapters = createDefaultAdapters();
+  const forceVerify = parsed.booleans.has('verify-contracts');
+
+  const slots = configPath
+    ? loadMatrixConfig(configPath).slots.filter(
+        (s) => s.harness_adapter !== 'manual-import',
+      )
+    : [
+        {
+          slot_id: 'doctor-claude-code',
+          harness_adapter: 'claude-code' as const,
+          model_id: 'default',
+          api_key_env: 'DOCTOR',
+          provider_trust: 'direct_official' as const,
+          skill_mode: 'pure_mcp' as const,
+          cache_mode: 'cold-live' as const,
+        },
+      ];
+
+  const { env: evalEnv } = loadEvalEnv(dataDir);
+  const { reports, blockedSlots } = await runContractSentinelForSlots({
+    slots,
+    adapters,
+    dataDir,
+    evalEnv,
+    forceVerify,
+  });
+
+  for (const rep of reports) {
+    console.log(
+      `[doctor] ${rep.adapter_id}: status=${rep.status}, version=${rep.version_info.version_fingerprint}, binary=${rep.version_info.binary_path}`,
+    );
+    if (rep.drift_message) {
+      console.error(rep.drift_message);
+    }
+  }
+  for (const b of blockedSlots) {
+    console.warn(`[doctor] blocked slot ${b.slot.slot_id}: ${b.reason}`);
+  }
+  if (reports.some((r) => r.status === 'drift_failed')) {
+    process.exitCode = 1;
+  }
 }
 
 function handleExportSummary(parsed: ParsedCliArgs): void {
@@ -308,7 +380,9 @@ function handleExportSummary(parsed: ParsedCliArgs): void {
 
   fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
   fs.writeFileSync(path.resolve(outPath), md, 'utf8');
-  console.log(`Exported desensitized summary (${verdicts.length} cases) -> ${outPath}`);
+  console.log(
+    `Exported desensitized summary (${verdicts.length} cases) -> ${outPath}`,
+  );
 }
 
 function printUsage(): void {
@@ -317,32 +391,33 @@ function printUsage(): void {
       'Usage: npm run eval -- <command> [options]',
       '',
       'Available commands:',
-      '  audit           Run offline L1 (and L2/L3 in S1-2+) audit over a run directory',
+      '  run             Execute serial benchmark matrix with sentinel, cooldown & audit',
+      '  audit           Run L1 -> L2 -> L3 audit pipeline over a run directory',
+      '  doctor          Probe harness versions and run zero-LLM contract checks',
       '  import-manual   Mark trace cursor or import manual Cherry Studio transcripts',
       '  export-summary  Export desensitized milestone summary markdown',
-      '  run             (Scheduled in S1-2) Execute serial benchmark matrix',
-      '  doctor          (Scheduled in S1-2) Probe harness versions and contracts',
     ].join('\n'),
   );
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const parsed = parseCliArgs(process.argv.slice(2));
   switch (parsed.command) {
-    case 'import-manual':
-      handleImportManual(parsed);
+    case 'run':
+      await handleRun(parsed);
       break;
     case 'audit':
-      handleAudit(parsed);
+      await handleAudit(parsed);
+      break;
+    case 'doctor':
+      await handleDoctor(parsed);
+      break;
+    case 'import-manual':
+      handleImportManual(parsed);
       break;
     case 'export-summary':
       handleExportSummary(parsed);
       break;
-    case 'run':
-    case 'doctor':
-      throw new Error(
-        `Command "${parsed.command}" is scheduled for S1-2 (runner + sentinel).`,
-      );
     case 'help':
     case '--help':
     case '-h':
@@ -353,4 +428,7 @@ function main(): void {
   }
 }
 
-main();
+main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exitCode = 1;
+});

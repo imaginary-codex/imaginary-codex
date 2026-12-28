@@ -356,7 +356,8 @@ function main() {
     traceFd = fs.openSync(traceOut, 'a');
   }
 
-  let seqCounter = 0;
+  const rawSeqOffset = Number.parseInt(process.env.EVAL_SEQ_OFFSET ?? '0', 10);
+  let seqCounter = Number.isInteger(rawSeqOffset) && rawSeqOffset > 0 ? rawSeqOffset : 0;
   /** @type {Map<string, { rpcId: string|number, toolName: string, args: Record<string, unknown>, startTs: number, concurrentInFlight: number, cancelled: boolean }>} */
   const pending = new Map();
   let flushedOnExit = false;

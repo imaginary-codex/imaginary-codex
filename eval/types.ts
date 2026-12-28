@@ -340,4 +340,5 @@ export interface CaseAuditVerdict {
   l1: L1Report;
   l2?: L2CaseSummary;
   l3?: L3AttributionReport;
+  l3_error?: string;
 }

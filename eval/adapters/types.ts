@@ -25,6 +25,8 @@ export interface AdapterPrepareContext {
   unsetEnvKeys: string[];
   resolvedApiKey: string;
   resolvedBaseUrl?: string;
+  secrets: readonly string[];
+  evalEnv: Record<string, string>;
 }
 
 export interface PreparedSession {
@@ -34,8 +36,14 @@ export interface PreparedSession {
 export interface HarnessAdapter {
   readonly id: HarnessAdapterId;
   readonly tier: HarnessTier;
-  probeVersion(slot?: EvalSlotConfig): Promise<HarnessVersionInfo>;
-  verifyContract(slot?: EvalSlotConfig): Promise<ContractCheckResult>;
+  probeVersion(
+    slot?: EvalSlotConfig,
+    evalEnv?: Record<string, string>,
+  ): Promise<HarnessVersionInfo>;
+  verifyContract(
+    slot?: EvalSlotConfig,
+    evalEnv?: Record<string, string>,
+  ): Promise<ContractCheckResult>;
   prepare(ctx: AdapterPrepareContext): Promise<PreparedSession>;
   runTurn(params: {
     ctx: AdapterPrepareContext;

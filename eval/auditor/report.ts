@@ -180,7 +180,11 @@ export function renderRedListMarkdown(
     } else if (v.overall_status === 'UNVERIFIED_L1_ONLY') {
       lines.push('- **Note**: L2 semantic audit was skipped and L3 did not run; do not treat as PASS.');
     } else if (v.overall_status === 'INFRA_ERROR') {
-      lines.push('- **Infra Error**: Turn timed out, exited non-zero, produced empty answer, or hit missing warm seed / L3 parse failure (inspect `meta.json` and `turns.json`).');
+      lines.push(
+        v.l3_error
+          ? `- **Infra Error (L3 Judge)**: ${v.l3_error}`
+          : '- **Infra Error**: Turn timed out, exited non-zero, produced empty answer, or hit missing warm seed / L3 parse failure (inspect `meta.json` and `turns.json`).',
+      );
     }
     lines.push('');
   }
