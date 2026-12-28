@@ -1205,6 +1205,7 @@ describe('eval/adapters/claude-code helpers', () => {
       dataDir,
       runId: 'run-night-sub-max-wait',
       slotIds: ['sub-cold-slot'],
+      skipContractSentinel: true,
       clock: nightClock,
       rng: () => 0.5,
       gitShaOverride: 'sha444',
