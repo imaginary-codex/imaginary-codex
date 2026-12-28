@@ -268,9 +268,11 @@ export function parseWikiPage(rawPage: ProviderRawPage): ParsedPage {
     0,
   );
 
-  const leadSection = sections.find((s) => s.section_id === '__lead__');
+  const leadSection = sections.find(
+    (s) => s.section_id === '__lead__' && s.content.trim().length > 0,
+  );
   const firstNonEmptySection =
-    leadSection ?? sections.find((s) => s.content.length > 0);
+    leadSection ?? sections.find((s) => s.content.trim().length > 0);
   const leadSummary = truncateSummary(firstNonEmptySection?.content ?? '', 1500);
 
   const allInternalLinks = dedupeWikiLinks(
@@ -373,7 +375,7 @@ export function inferEntryTypeFromCategories(
   // Check primary lore carriers deterministically from categories
   const isBook = cleanCats.some((c) =>
     sourceSite === 'fandom'
-      ? /^(?:books?|book collections?|readables?|.* books?)$/i.test(c) &&
+      ? /^(?:books?|book collections?|readables?|.* books?|.* readables?)$/i.test(c) &&
         !/^(?:list of|character|weapon|artifact)/i.test(c)
       : /^(?:书籍|阅读物|书卷|藏书|图书|.*书籍)$/.test(c),
   );
@@ -383,7 +385,7 @@ export function inferEntryTypeFromCategories(
 
   const isQuest = cleanCats.some((c) =>
     sourceSite === 'fandom'
-      ? /^(?:quests|archon quests|story quests|world quests|hangout events|event quests|.* quests)$/i.test(
+      ? /^(?:quests|archon quests|story quests|world quests|hangout events|event quests|.* quests|.* quest series|.* quest acts?)$/i.test(
           c,
         )
       : /^(?:任务|魔神任务|传说任务|世界任务|邀约事件|活动任务|剧情任务|.*任务)$/.test(c),
@@ -394,7 +396,9 @@ export function inferEntryTypeFromCategories(
 
   const isWeapon = cleanCats.some((c) =>
     sourceSite === 'fandom'
-      ? /^(?:weapons|swords|claymores|polearms|bows|catalysts)$/i.test(c)
+      ? /^(?:weapons|swords|claymores|polearms|bows|catalysts|.* (?:weapons|swords|claymores|polearms|bows|catalysts))$/i.test(
+          c,
+        ) && !/^(?:list of|character)/i.test(c)
       : /^(?:武器|武器图鉴|单手剑|双手剑|长柄武器|弓|法器)$/.test(c),
   );
   if (isWeapon) {
@@ -403,7 +407,9 @@ export function inferEntryTypeFromCategories(
 
   const isArtifact = cleanCats.some((c) =>
     sourceSite === 'fandom'
-      ? /^(?:artifacts|artifact sets)$/i.test(c)
+      ? /^(?:artifacts|artifact sets|artifact pieces|flower of life|plume of death|sands of eon|goblet of eonothem|circlet of logos|.* artifact sets?)$/i.test(
+          c,
+        )
       : /^(?:圣遗物|圣遗物套装)$/.test(c),
   );
   if (isArtifact) {
@@ -412,7 +418,7 @@ export function inferEntryTypeFromCategories(
 
   const isItem = cleanCats.some((c) =>
     sourceSite === 'fandom'
-      ? /^(?:quest items|items|gadgets|furnishings|key items|readable items?)$/i.test(
+      ? /^(?:quest items|items|gadgets|furnishings|key items|readable items?|.* quest items?)$/i.test(
           c,
         )
       : /^(?:任务道具|任务物品|道具|小道具|贵重道具|摆设)$/.test(c),
@@ -423,7 +429,7 @@ export function inferEntryTypeFromCategories(
 
   const isLocation =
     cleanCats.some((c) =>
-      /^(?:locations?|regions?|areas?|subareas?|nations?|domains?|地点|地区|区域|地理|国家|秘境)$/i.test(
+      /^(?:locations?|regions?|areas?|subareas?|nations?|domains?|domains? of .*|.* (?:locations?|regions?|areas?|subareas?|nations?|domains?)|地点|地区|区域|地理|国家|秘境)$/i.test(
         c,
       ),
     ) || /[·・]地理$/.test(title);
@@ -432,7 +438,7 @@ export function inferEntryTypeFromCategories(
   }
 
   const isCharacter = cleanCats.some((c) =>
-    /^(?:characters?|playable characters?|npcs?|historical characters?|gods?|archons?|角色|人物|NPC|神明|未实装)$/i.test(
+    /^(?:characters?|playable characters?|npcs?|historical characters?|mentioned characters?|deceased characters?|quest npcs?|gods?|archons?|.* (?:characters?|npcs?)|角色|人物|NPC|神明|未实装)$/i.test(
       c,
     ),
   );

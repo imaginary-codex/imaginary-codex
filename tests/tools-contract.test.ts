@@ -1726,4 +1726,190 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
     expect(defaultAliases.lookup('密合之约印')).toBeNull();
     expect(defaultAliases.lookup('Seal of Chymical Marriage')).toBeNull();
   });
+
+  it('v1.0 S2-1: upgrades read_entry_sections.keyword with phrase-first, English stopword filtering, and multi-word AND priority', async () => {
+    const cacheDir = await makeTempDir();
+    const clock = new VirtualClock(1_700_000_000_000);
+
+    const lines: string[] = [];
+    for (let i = 1; i <= 30; i++) {
+      if (i === 5) {
+        lines.push('<p>Line 5: A broken seal of wax rested atop the dusty wooden desk.</p>');
+      } else if (i === 15) {
+        lines.push(
+          '<p>Line 15: The treatise names the Seal of Chymical Marriage as the final alchemical union.</p>',
+        );
+      } else if (i === 24) {
+        lines.push(
+          '<p>Line 24: Scholars debated the Chymical Union Covenant beneath the northern spire.</p>',
+        );
+      } else {
+        lines.push(
+          `<p>Line ${i}: A routine record of the observatory archive with plenty of filler words of no relevance.</p>`,
+        );
+      }
+    }
+    const html = `<div class="mw-parser-output">
+      <p>Lead overview of the treatise.</p>
+      <h2><span class="mw-headline" id="Records">Records</span></h2>
+      ${lines.join('\n')}
+    </div>`;
+
+    const transport = new RecordingMockTransport(() => ({
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        parse: {
+          title: 'Alchemical Notes',
+          revid: 9501,
+          categories: [{ category: 'Books' }],
+          text: html,
+        },
+      }),
+    }));
+
+    const service = new LoreService({
+      config: loadRuntimeConfig({ IMAGINARY_CODEX_CACHE_DIR: cacheDir }),
+      transport,
+      clock,
+    });
+
+    // 1. Phrase-first: `"Seal of Chymical Marriage"` matches ONLY Line 15 (excludes Line 5 "seal" and all "of" noise lines)
+    const phraseRes = await service.readEntrySections({
+      title: 'Alchemical Notes',
+      source: 'fandom',
+      keyword: 'Seal of Chymical Marriage',
+    });
+    expect(validators.read(phraseRes)).toBe(true);
+    expect(phraseRes.data?.keyword_match_info?.matched_lines).toBe(1);
+    expect(phraseRes.data?.keyword_match_info?.windows_returned).toBe(1);
+    expect(phraseRes.data?.sections[0]?.content).toContain('Line 15:');
+    expect(phraseRes.data?.sections[0]?.content).not.toContain('Line 5:');
+    expect(phraseRes.data?.sections[0]?.content).not.toContain('Line 1:');
+
+    // 2. Multi-word AND priority (with stopword filtering): reordered terms `"Covenant of the Chymical Union"` match ONLY Line 24
+    const andRes = await service.readEntrySections({
+      title: 'Alchemical Notes',
+      source: 'fandom',
+      keyword: 'Covenant of the Chymical Union',
+    });
+    expect(validators.read(andRes)).toBe(true);
+    expect(andRes.data?.keyword_match_info?.matched_lines).toBe(1);
+    expect(andRes.data?.keyword_match_info?.windows_returned).toBe(1);
+    expect(andRes.data?.sections[0]?.content).toContain('Line 24:');
+    expect(andRes.data?.sections[0]?.content).not.toContain('Line 15:');
+    expect(andRes.data?.keyword_match_info?.matched_terms).not.toContain('of');
+    expect(andRes.data?.keyword_match_info?.matched_terms).not.toContain('the');
+
+    // 3. Stopword-filtered OR fallback: `"Marriage of nonmatching_xyz"` does NOT match "of" noise lines, ONLY Line 15
+    const filteredOrRes = await service.readEntrySections({
+      title: 'Alchemical Notes',
+      source: 'fandom',
+      keyword: 'Marriage of nonmatching_xyz',
+    });
+    expect(validators.read(filteredOrRes)).toBe(true);
+    expect(filteredOrRes.data?.keyword_match_info?.matched_lines).toBe(1);
+    expect(filteredOrRes.data?.keyword_match_info?.matched_terms).toEqual([
+      'Marriage',
+    ]);
+    expect(filteredOrRes.data?.sections[0]?.content).toContain('Line 15:');
+
+    // 4. Explicit `|` OR separator matches both clauses accurately
+    const explicitOrRes = await service.readEntrySections({
+      title: 'Alchemical Notes',
+      source: 'fandom',
+      keyword: 'Seal of Chymical Marriage | Chymical Union Covenant',
+    });
+    expect(validators.read(explicitOrRes)).toBe(true);
+    expect(explicitOrRes.data?.keyword_match_info?.matched_lines).toBe(2);
+    expect(explicitOrRes.data?.keyword_match_info?.windows_returned).toBe(2);
+
+    // 5. R2 red-team edge cases: outer quotes/brackets/punctuation, short-ASCII phrase boundary ("Act I"),
+    // comma-containing titles ("O, Archon, Hear Me!"), stopword comma clause ("A, ..."), and bilingual `|` OR
+    const edgeHtml = `<div class="mw-parser-output">
+      <p>Lead.</p>
+      <h2><span class="mw-headline" id="Chapters">Chapters</span></h2>
+      <p>Chapter 1: Archon Quest Act II begins in the desert.</p>
+      <p>Chapter 2: Guards must act in accordance with the decree.</p>
+      <p>Chapter 3: Archon Quest Act I: The Outlander Who Caught the Wind.</p>
+      <p>Chapter 4: A filler line about an ordinary apple.</p>
+      <p>Chapter 5: The hymn opens with O, Archon, Hear Me! across the valley.</p>
+      <p>Chapter 6: Another line mentioning Archon politics only.</p>
+      <p>Chapter 7: Ancient chronicle 《日月前事》 records Khaenri'ah before the fall.</p>
+      <p>Chapter 8: Scholars invoked the Chymical Marriage Seal in the inner chamber.</p>
+      <h2><span class="mw-headline" id="Other_Languages">Other Languages</span></h2>
+      <p>Chinese (Simplified): 密合之约印</p>
+    </div>`;
+    const edgeTransport = new RecordingMockTransport(() => ({
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        parse: {
+          title: 'Edge Cases Page',
+          revid: 9502,
+          categories: [{ category: 'Lore' }],
+          text: edgeHtml,
+        },
+      }),
+    }));
+    const edgeService = new LoreService({
+      config: loadRuntimeConfig({ IMAGINARY_CODEX_CACHE_DIR: cacheDir }),
+      transport: edgeTransport,
+      clock,
+    });
+
+    // Quoted / punctuated queries strip wrappers cleanly
+    const quotedKw = await edgeService.readEntrySections({
+      title: 'Edge Cases Page',
+      source: 'fandom',
+      keyword: '"What is Khaenri\'ah?"',
+    });
+    expect(quotedKw.data?.keyword_match_info?.matched_lines).toBe(1);
+    expect(quotedKw.data?.sections[0]?.content).toContain("Khaenri'ah");
+
+    const bookBracketKw = await edgeService.readEntrySections({
+      title: 'Edge Cases Page',
+      source: 'fandom',
+      keyword: '《日月前事》',
+    });
+    expect(bookBracketKw.data?.keyword_match_info?.matched_lines).toBe(1);
+
+    // Short-ASCII boundary: "Act I" matches Chapter 3 ONLY (not "Act II" or "act in")
+    const actIRes = await edgeService.readEntrySections({
+      title: 'Edge Cases Page',
+      source: 'fandom',
+      keyword: 'Act I',
+    });
+    expect(actIRes.data?.keyword_match_info?.matched_lines).toBe(1);
+    expect(actIRes.data?.sections[0]?.content).toContain('Chapter 3:');
+
+    // Comma title verbatim match: "O, Archon, Hear Me!" matches Chapter 5 ONLY (not Chapter 6 "Archon")
+    const commaTitleRes = await edgeService.readEntrySections({
+      title: 'Edge Cases Page',
+      source: 'fandom',
+      keyword: 'O, Archon, Hear Me!',
+    });
+    expect(commaTitleRes.data?.keyword_match_info?.matched_lines).toBe(1);
+    expect(commaTitleRes.data?.sections[0]?.content).toContain('Chapter 5:');
+
+    // Stopword clause in comma OR ("A, Khaenri'ah") drops stopword-only clause "A"
+    const stopwordCommaRes = await edgeService.readEntrySections({
+      title: 'Edge Cases Page',
+      source: 'fandom',
+      keyword: "A, Khaenri'ah",
+    });
+    expect(stopwordCommaRes.data?.keyword_match_info?.matched_lines).toBe(1);
+
+    // Bilingual `|` OR evaluates each clause independently (single hit in Other Languages does not drop body AND hit)
+    const bilingualPipeRes = await edgeService.readEntrySections({
+      title: 'Edge Cases Page',
+      source: 'fandom',
+      keyword: '密合之约印 | Seal of Chymical Marriage',
+    });
+    expect(bilingualPipeRes.data?.keyword_match_info?.matched_lines).toBe(2);
+    const bilingualCombined =
+      bilingualPipeRes.data?.sections.map((s) => s.content).join('\n') ?? '';
+    expect(bilingualCombined).toContain('密合之约印');
+    expect(bilingualCombined).toContain('Chapter 8:');
+  });
 });

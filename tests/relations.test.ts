@@ -1168,4 +1168,245 @@ describe('v0.2 Phase 3: find_lore_relations (IMP-04 + U6, zero aliases.yaml reli
     expect(validateRelations(sectionHintRel)).toBe(true);
     expect(bwikiQueries).toEqual(['沙尔·北境钟塔']);
   });
+
+  it('v1.0 S2-1: calibrates encyclopedia overview entry_types via batch categories even without entry_types filter, and guides single-sided BWIKI cooldown CJK zero-hits', async () => {
+    const cacheDir = await makeTempDir();
+    const clock = new VirtualClock(1_700_000_000_000);
+
+    let bwiki567 = false;
+    const transport = new RecordingMockTransport((req) => {
+      const parsed = new URL(req.url);
+      if (parsed.hostname === 'genshin-impact.fandom.com') {
+        const list = parsed.searchParams.get('list');
+        const action = parsed.searchParams.get('action');
+        const prop = parsed.searchParams.get('prop');
+        if (list === 'search') {
+          const q = parsed.searchParams.get('srsearch') ?? '';
+          if (q === 'Alchemical Seal') {
+            return {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                query: {
+                  search: [
+                    {
+                      title: 'Alchemical Society',
+                      snippet: 'An organization mentioned in the World Quest series and readable books.',
+                    },
+                    {
+                      title: 'Alchemical Codex',
+                      snippet: 'A collected text.',
+                    },
+                  ],
+                },
+              }),
+            };
+          }
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ query: { search: [] } }),
+          };
+        }
+        if (action === 'parse' && parsed.searchParams.get('page') === 'Alchemical Seal') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              parse: {
+                title: 'Alchemical Seal',
+                revid: 9601,
+                categories: [{ category: 'Lore' }],
+                text: buildFandomPageWithOtherLanguages('Alchemical Seal', '炼金密印'),
+              },
+            }),
+          };
+        }
+        if (list === 'backlinks') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              query: {
+                backlinks: [
+                  { pageid: 1, ns: 0, title: 'Alchemical Society' },
+                  { pageid: 2, ns: 0, title: 'Alchemical Codex' },
+                ],
+              },
+            }),
+          };
+        }
+        if (prop === 'categories') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              query: {
+                pages: [
+                  {
+                    title: 'Alchemical Society',
+                    categories: [
+                      { title: 'Category:Organizations' },
+                      { title: 'Category:Lore' },
+                    ],
+                  },
+                  {
+                    title: 'Alchemical Codex',
+                    categories: [{ title: 'Category:Books' }],
+                  },
+                ],
+              },
+            }),
+          };
+        }
+      }
+
+      if (parsed.hostname === 'wiki.biligame.com') {
+        if (bwiki567) {
+          return { status: 567, headers: {}, body: 'Rate limited' };
+        }
+      }
+      return { status: 404, headers: {}, body: 'Not found' };
+    });
+
+    const service = new LoreService({
+      config: loadRuntimeConfig({
+        IMAGINARY_CODEX_CACHE_DIR: cacheDir,
+        IMAGINARY_CODEX_SOURCES: 'both',
+      }),
+      transport,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      clock,
+    });
+
+    // 1. Even WITHOUT `entry_types` filter, batch categories calibrate `Alchemical Society` -> `other` & `Alchemical Codex` -> `book`
+    const relRes = await service.findLoreRelations({
+      entity: 'Alchemical Seal',
+      lang: 'en',
+    });
+    expect(validateRelations(relRes)).toBe(true);
+    const society = relRes.data?.relations.find((r) => r.title === 'Alchemical Society');
+    const codex = relRes.data?.relations.find((r) => r.title === 'Alchemical Codex');
+    expect(society?.entry_type).toBe('other');
+    expect(codex?.entry_type).toBe('book');
+
+    // 2. Single-sided BWIKI cooldown + pure Chinese query returning 0 hits on Fandom emits explicit guidance
+    bwiki567 = true;
+    const zhCooldownZero = await service.findLoreRelations({
+      entity: '未收录中文组织',
+      lang: 'both',
+    });
+    expect(validateRelations(zhCooldownZero)).toBe(true);
+    expect(zhCooldownZero.degraded).toBe(true);
+    expect(zhCooldownZero.data?.relations).toEqual([]);
+    const noMatchWarn = zhCooldownZero.warnings.find((w) => w.code === 'NO_SEARCH_MATCH');
+    expect(noMatchWarn?.message).toContain('Chinese source (BWIKI)');
+    expect(noMatchWarn?.message).toContain('do NOT mean no related entries exist');
+    expect(noMatchWarn?.message).toContain('Do NOT retry BWIKI/lang="zh"');
+
+    // 3. R2 P0-1: real Fandom subcategories (Mentioned Characters, Fontaine Subareas, Artifact Pieces, World Quest Series)
+    // are NOT clobbered to `other`, and a Step-4b `prop=categories` timeout propagates `degraded: true`
+    const subcatCache = await makeTempDir();
+    let timeoutCategories = false;
+    const subcatTransport = new RecordingMockTransport((req) => {
+      const parsed = new URL(req.url);
+      if (parsed.hostname === 'genshin-impact.fandom.com') {
+        const list = parsed.searchParams.get('list');
+        const action = parsed.searchParams.get('action');
+        const prop = parsed.searchParams.get('prop');
+        if (list === 'search') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              query: {
+                search: [
+                  { title: 'Rene de Petrichor', snippet: 'Historical alchemist.' },
+                  { title: 'Institute of Natural Philosophy', snippet: 'Submerged ruins.' },
+                  { title: 'Nymphs Dream Cup', snippet: 'Goblet relic.' },
+                  { title: 'Narzissenkreuz Adventure Series', snippet: 'Fontaine arc.' },
+                ],
+              },
+            }),
+          };
+        }
+        if (action === 'parse') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              parse: {
+                title: 'Fontaine Research',
+                revid: 9701,
+                categories: [{ category: 'Lore' }],
+                text: buildFandomPageWithOtherLanguages('Fontaine Research', '枫丹研究'),
+              },
+            }),
+          };
+        }
+        if (list === 'backlinks') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ query: { backlinks: [] } }),
+          };
+        }
+        if (prop === 'categories') {
+          if (timeoutCategories) {
+            throw new HttpTimeoutError(req.url, 6_500);
+          }
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              query: {
+                pages: [
+                  { title: 'Rene de Petrichor', categories: [{ title: 'Category:Mentioned Characters' }] },
+                  { title: 'Institute of Natural Philosophy', categories: [{ title: 'Category:Fontaine Subareas' }] },
+                  { title: 'Nymphs Dream Cup', categories: [{ title: 'Category:Artifact Pieces' }] },
+                  { title: 'Narzissenkreuz Adventure Series', categories: [{ title: 'Category:World Quest Series' }] },
+                ],
+              },
+            }),
+          };
+        }
+      }
+      return { status: 404, headers: {}, body: 'Not found' };
+    });
+
+    const subcatService = new LoreService({
+      config: loadRuntimeConfig({
+        IMAGINARY_CODEX_CACHE_DIR: subcatCache,
+        IMAGINARY_CODEX_SOURCES: 'en',
+      }),
+      transport: subcatTransport,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      clock,
+    });
+    const subcatRes = await subcatService.findLoreRelations({
+      entity: 'Fontaine Research',
+      lang: 'en',
+    });
+    expect(validateRelations(subcatRes)).toBe(true);
+    expect(subcatRes.degraded).toBe(false);
+    const byTitle = new Map(
+      (subcatRes.data?.relations ?? []).map((r) => [r.title, r.entry_type]),
+    );
+    expect(byTitle.get('Rene de Petrichor')).toBe('character');
+    expect(byTitle.get('Institute of Natural Philosophy')).toBe('location');
+    expect(byTitle.get('Nymphs Dream Cup')).toBe('artifact');
+    expect(byTitle.get('Narzissenkreuz Adventure Series')).toBe('quest');
+
+    // Step-4b timeout propagates degraded=true & CIRCUIT_BREAKER_OPEN instead of caching silently
+    timeoutCategories = true;
+    const degradedCatRes = await subcatService.findLoreRelations({
+      entity: 'Another Research Topic',
+      lang: 'en',
+    });
+    expect(validateRelations(degradedCatRes)).toBe(true);
+    expect(degradedCatRes.degraded).toBe(true);
+    expect(
+      degradedCatRes.warnings.some((w) => w.code === 'CIRCUIT_BREAKER_OPEN'),
+    ).toBe(true);
+  });
 });

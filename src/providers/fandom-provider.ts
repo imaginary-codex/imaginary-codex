@@ -89,6 +89,7 @@ interface MediaWikiSearchItem {
   snippet?: string;
   sectionsnippet?: string;
   titlesnippet?: string;
+  redirectsnippet?: string;
   timestamp?: string;
 }
 
@@ -122,6 +123,9 @@ interface FandomBacklinksResponse {
 
 interface FandomBatchCategoriesResponse {
   error?: MediaWikiApiError;
+  continue?: {
+    clcontinue?: string;
+  };
   query?: {
     normalized?: Array<{ from?: string; to?: string }>;
     redirects?: Array<{ from?: string; to?: string }>;
@@ -443,7 +447,7 @@ export class FandomProvider implements LoreProvider {
       list: 'search',
       srnamespace: 0,
       srlimit: fetchLimit,
-      srprop: 'snippet|timestamp|sectionsnippet|titlesnippet',
+      srprop: 'snippet|timestamp|sectionsnippet|titlesnippet|redirectsnippet',
       srsearch: cleanQuery,
     });
 
@@ -461,6 +465,7 @@ export class FandomProvider implements LoreProvider {
       const cleanSnippet =
         stripSnippetHtml(item.snippet ?? '') ||
         stripSnippetHtml(item.sectionsnippet ?? '') ||
+        stripSnippetHtml(item.redirectsnippet ?? '') ||
         stripSnippetHtml(item.titlesnippet ?? '');
       results.push({
         title,
@@ -627,8 +632,9 @@ export class FandomProvider implements LoreProvider {
   }
 
   /**
-   * Batch-fetches non-hidden MediaWiki categories for up to 50 titles in a single
-   * `/api.php?action=query&prop=categories` request for deterministic `entry_types` filtering.
+   * Batch-fetches non-hidden MediaWiki categories for up to 20 titles per request
+   * (staying comfortably below MediaWiki's 500-row `cllimit=max` cap so alphabetically
+   * late categories like `Quests` / `Readables` / `Weapons` are not truncated).
    */
   public async getPageCategories(
     titles: string[],
@@ -642,7 +648,7 @@ export class FandomProvider implements LoreProvider {
         continue;
       }
       const key = clean.toLowerCase();
-      if (!seen.has(key) && uniqueTitles.length < 50) {
+      if (!seen.has(key) && uniqueTitles.length < 20) {
         seen.add(key);
         uniqueTitles.push(clean);
       }
@@ -660,6 +666,12 @@ export class FandomProvider implements LoreProvider {
         redirects: 1,
         titles: uniqueTitles.join('|'),
       });
+
+      // If MediaWiki still truncated category rows (`clcontinue`), avoid returning
+      // partial category sets that could falsely downgrade pages to `'other'`.
+      if (payload.continue?.clcontinue) {
+        return result;
+      }
 
       const pages = payload.query?.pages ?? [];
       const catsByCanonicalLower = new Map<string, string[]>();

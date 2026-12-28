@@ -453,6 +453,34 @@ export function filterRelevantPrefixTrimCandidates(
   });
 }
 
+const CITATION_REFERENCE_SNIPPET_PATTERNS: RegExp[] = [
+  /\b(?:mentioned|referenced|described|recorded|appears?|featured|introduced|recounted|detailed|cited|quoted)\s+in\s+(?:the\s+)?[^.;!?]{0,90}/gi,
+  /\baccording\s+to\s+(?:the\s+)?[^.;!?]{0,90}/gi,
+  /\bfrom\s+the\s+(?:books?|readables?|weapons?|artifacts?|quests?|items?)\b[^.;!?]{0,70}/gi,
+  /(?:见于|出自|收录于|记载于|记录于|出自于)(?:(?!(?:的(?:书籍|藏书|道具|任务道具|武器|圣遗物|任务)|[。；！？\n])).){0,45}/g,
+  /在[^。；！？\n]{0,28}(?:任务|书籍|武器|圣遗物|道具)中(?:提及|提到|记载|出现|登场)/g,
+];
+
+const ENCYCLOPEDIA_OVERVIEW_TITLE_PATTERN =
+  /(?:时间线|世界观|设定集|势力|组织|结社|教团|战争|灾变|执政|罪人|未实装|魔女会|愚人众|龙王|骑士团|七星|降临者|^(?:天空岛|提瓦特|坎瑞亚|渊下宫|雷穆利亚)$|\b(?:timeline|lore|factions?|organizations?|ordo|order|war|cataclysm|shades|sinners|sovereigns|fatui|hexenzirkel|descenders?)\b|^(?:celestia|teyvat|khaenri'ah|enkanomiya|remuria)$)/i;
+
+const EXPLICIT_CARRIER_TITLE_PATTERN =
+  /(?:馆藏|书卷|藏书|丛书|书页|残章|手记|记事|日记|书籍|秘典|拾遗|轶事|游览指南|魔神任务|世界任务|传说任务|邀约事件|单手剑|双手剑|长柄武器|法器|之弓|圣遗物|之匣|之钥|残碑|石碑|\b(?:books?|collection|chronicles?|folio|readable|travel guide|vol(?:ume)?\.?|quests?|sword|claymore|polearm|catalyst|bows?|artifacts?|box|tablet)\b)/i;
+
+const OVERVIEW_LOCATION_TITLE_PATTERN =
+  /^(?:天空岛|提瓦特|坎瑞亚|渊下宫|雷穆利亚|celestia|teyvat|khaenri'ah|enkanomiya|remuria)$|[·・]地理$/i;
+
+const OVERVIEW_NON_LOCATION_TOPIC_PATTERN =
+  /(?:时间线|世界观|设定集|历史|势力|组织|结社|教团|战争|灾变|执政|罪人|未实装|魔女会|愚人众|龙王|骑士团|七星|降临者|\b(?:timeline|lore|history|factions?|organizations?|ordo|order|war|cataclysm|shades|sinners|sovereigns|fatui|hexenzirkel|descenders?)\b)/i;
+
+function stripCitationReferencesFromSnippet(snippet: string): string {
+  let cleaned = snippet;
+  for (const pattern of CITATION_REFERENCE_SNIPPET_PATTERNS) {
+    cleaned = cleaned.replace(pattern, ' ');
+  }
+  return cleaned.replace(/\s+/g, ' ').trim();
+}
+
 /**
  * Coarse `EntryType` classifier for search results (uses deterministic `inferEntryType`
  * when a parsed page is available, or improved title/snippet cues otherwise).
@@ -465,9 +493,60 @@ export function inferCandidateEntryType(
   if (parsedPage) {
     return inferEntryType(parsedPage);
   }
-  const text = `${title} ${snippet}`;
+
+  const trimmedTitle = title.trim();
+  const cleanSnippet = stripCitationReferencesFromSnippet(snippet);
+
+  // Domain / geographic overview pages should not be hijacked by drop lists (e.g. "掉落圣遗物")
+  const looksLikeDomainOrGeo =
+    /[·・]地理$/.test(trimmedTitle) ||
+    /(?:祝圣秘境|炼武秘境|精通秘境)/.test(snippet) ||
+    (/(?:之顶|秘境)$/.test(trimmedTitle) &&
+      !/(?:任务|书籍|圣遗物|武器)/.test(trimmedTitle));
+  if (looksLikeDomainOrGeo) {
+    return 'location';
+  }
+
+  // Encyclopedia overview / faction / historical-event pages: do not let incidental
+  // carrier mentions in snippets misclassify them unless the snippet explicitly defines
+  // the entry itself as a primary carrier.
+  const looksLikeOverviewTitle =
+    ENCYCLOPEDIA_OVERVIEW_TITLE_PATTERN.test(trimmedTitle) &&
+    !EXPLICIT_CARRIER_TITLE_PATTERN.test(trimmedTitle);
+  if (looksLikeOverviewTitle) {
+    if (
+      /^(?:a |an |the )?(?:archon |world |story |event )?quest\b|is (?:an? |the )?(?:archon |world |story |event )?quest\b|^(?:新版本)?(?:魔神|世界|传说|活动)?任务/i.test(
+        cleanSnippet,
+      )
+    ) {
+      return 'quest';
+    }
+    if (
+      /^(?:a |an |the )?(?:book|readable)\b|is (?:an? |the )?(?:book|readable)\b|是.{0,6}(?:一本|游戏内).{0,6}书籍|(?:书籍|藏书|丛书)合集/i.test(
+        cleanSnippet,
+      )
+    ) {
+      return 'book';
+    }
+    if (
+      /^(?:a |an |the )?(?:food |quest |key )?item\b|is (?:an? |the )?(?:food |quest |key )?item\b/i.test(
+        cleanSnippet,
+      )
+    ) {
+      return 'item';
+    }
+    if (
+      OVERVIEW_LOCATION_TITLE_PATTERN.test(trimmedTitle) &&
+      !OVERVIEW_NON_LOCATION_TOPIC_PATTERN.test(trimmedTitle)
+    ) {
+      return 'location';
+    }
+    return 'other';
+  }
+
+  const text = `${trimmedTitle} ${cleanSnippet}`;
   if (
-    /(?:馆藏|书卷|藏书|丛书|书页|残章|手记|记事|日记|书籍|秘典|编年史|拾遗|轶事|\bbooks?\b|\bcollection\b|\bchronicle\b|\bfolio\b|\breadable\b|\bvol(?:ume)?\.?\b)/i.test(
+    /(?:馆藏|书卷|藏书|丛书|书页|残章|手记|记事|日记|书籍|秘典|编年史|拾遗|轶事|游览指南|\bbooks?\b|\bcollection\b|\bchronicles?\b|\bfolio\b|\breadable\b|\btravel guide\b|\bvol(?:ume)?\.?\b)/i.test(
       text,
     )
   ) {
@@ -478,7 +557,7 @@ export function inferCandidateEntryType(
   // are never misclassified as `weapon`.
   const looksLikeCharacterIntro =
     /(?:playable\s+(?:[a-z]+\s+)?character|is\s+an?\s+(?:playable|historical|quest-exclusive)?\s*(?:anemo|geo|electro|dendro|hydro|pyro|cryo)?\s*(?:character|npc|god|archon)|(?:风|岩|雷|草|水|火|冰)元素.{0,10}角色|角色图鉴|自机角色|可操控角色)/i.test(
-      snippet,
+      cleanSnippet,
     );
   if (looksLikeCharacterIntro) {
     return 'character';
@@ -487,7 +566,7 @@ export function inferCandidateEntryType(
     /(?:武器|单手剑|双手剑|长柄武器|法器|弓箭|长弓|短弓|\bweapons?\b|\bsword\b|\bclaymore\b|\bpolearm\b|\bcatalyst\b|\bbows?\b)/i.test(
       text,
     ) ||
-    /之弓$/.test(title.trim())
+    /之弓$/.test(trimmedTitle)
   ) {
     return 'weapon';
   }
@@ -704,6 +783,14 @@ function toTopEntryPreview(
   };
 }
 
+function extractPageSnippetText(page: ParsedPage): string {
+  if (page.lead_summary && page.lead_summary.trim().length > 0) {
+    return truncateSummary(page.lead_summary, 500);
+  }
+  const firstNonEmpty = page.sections.find((s) => s.content.trim().length > 0);
+  return firstNonEmpty ? truncateSummary(firstNonEmpty.content, 500) : '';
+}
+
 function pageToSearchResult(params: {
   page: ParsedPage;
   confidence: 'high' | 'medium' | 'low';
@@ -719,7 +806,7 @@ function pageToSearchResult(params: {
     url: page.url,
     license: page.license,
     attribution: page.attribution,
-    snippet: truncateSummary(page.lead_summary, 500),
+    snippet: extractPageSnippetText(page),
     confidence,
     alignment_status: alignmentStatus,
     cross_lang_titles: crossLangTitles,
@@ -966,12 +1053,14 @@ export class LoreSearchEngine {
       : null;
 
     const parsedPagesByKey = new Map<string, ParsedPage>();
+    const attemptedFandomParses = new Set<string>();
     let bwikiDirectPage: ParsedPage | null = null;
     let bwikiCandidates: ProviderSearchCandidate[] = [];
     let fandomCandidates: ProviderSearchCandidate[] = [];
     let fandomTopParsed: ParsedPage | null = null;
 
     let bwikiPageFailed = false;
+    let bwikiPageSkippedForApiRecovery = false;
     let bwikiPageHitRateLimit = false;
     let bwikiApiFailed = false;
     let bwikiApiSucceeded = false;
@@ -1005,18 +1094,28 @@ export class LoreSearchEngine {
 
     const tryDirectBwikiCdnProbe = async (
       candidateTitle: string,
+      options?: { deferOpenWarningIfApiReady?: boolean },
     ): Promise<ParsedPage | null> => {
       if (!isAllowedBwikiPageUrl(candidateTitle)) {
         return null;
       }
       const pageSnap = this.circuitBreaker.getSnapshot('bwiki_page');
       if (pageSnap.state === 'OPEN') {
+        const apiReady = this.circuitBreaker.getSnapshot('bwiki_api').state !== 'OPEN';
+        if (options?.deferOpenWarningIfApiReady && apiReady) {
+          // During the independent API recovery window (t=16s..30s after CDN 567),
+          // skip Tier 2 CDN silently so Tier 4 API can serve cleanly without emitting a
+          // false CIRCUIT_BREAKER_OPEN / degraded flag.
+          bwikiPageSkippedForApiRecovery = true;
+          return null;
+        }
         bwikiPageFailed = true;
         degraded = true;
         addWarning({
           code: 'CIRCUIT_BREAKER_OPEN',
           source: 'bwiki',
-          message: `BWIKI CDN page reads are in cooldown; retry after ${pageSnap.retryAfterSeconds}s.`,
+          message:
+            'BWIKI CDN page reads are in cooldown. Do NOT retry source="bwiki" or lang="zh" in this turn—switch immediately to Fandom or already retrieved sources.',
           retry_after_seconds: pageSnap.retryAfterSeconds,
         });
         return null;
@@ -1046,14 +1145,23 @@ export class LoreSearchEngine {
           : null);
 
       if (directCandidateZh) {
-        bwikiDirectPage = await tryDirectBwikiCdnProbe(directCandidateZh);
+        bwikiDirectPage = await tryDirectBwikiCdnProbe(directCandidateZh, {
+          deferOpenWarningIfApiReady: true,
+        });
 
         // If exact title 404'd and no alias matched, try algorithmic Chinese particle/suffix
         // variants via zero-API CDN probe (e.g. `公主的匣子` -> `公主之匣`)
-        if (!bwikiDirectPage && !bwikiPageFailed && !aliasMatched) {
+        if (
+          !bwikiDirectPage &&
+          !bwikiPageFailed &&
+          !bwikiPageSkippedForApiRecovery &&
+          !aliasMatched
+        ) {
           const morphVariants = generateChineseMorphVariants(directCandidateZh);
           for (const variant of morphVariants) {
-            const hit = await tryDirectBwikiCdnProbe(variant);
+            const hit = await tryDirectBwikiCdnProbe(variant, {
+              deferOpenWarningIfApiReady: true,
+            });
             if (hit) {
               bwikiDirectPage = hit;
               fallbackApplied = {
@@ -1062,7 +1170,7 @@ export class LoreSearchEngine {
               };
               break;
             }
-            if (bwikiPageFailed) {
+            if (bwikiPageFailed || bwikiPageSkippedForApiRecovery) {
               break;
             }
           }
@@ -1139,6 +1247,7 @@ export class LoreSearchEngine {
             fandomCandidates.find((c) => !c.title.includes('/')) ??
             fandomCandidates[0];
           if (topFandom) {
+            attemptedFandomParses.add(normalizeLookupKey(topFandom.title));
             try {
               const parsedFandom = await this.fetchAndParse(
                 'fandom',
@@ -1308,6 +1417,10 @@ export class LoreSearchEngine {
       const apiSnap = this.circuitBreaker.getSnapshot('bwiki_api');
       if (apiSnap.state === 'OPEN') {
         const pageSnap = this.circuitBreaker.getSnapshot('bwiki_page');
+        const combinedRetryAfter =
+          pageSnap.state === 'OPEN'
+            ? Math.max(apiSnap.retryAfterSeconds, pageSnap.retryAfterSeconds)
+            : apiSnap.retryAfterSeconds;
         bwikiApiFailed = true;
         degraded = true;
         addWarning({
@@ -1315,9 +1428,9 @@ export class LoreSearchEngine {
           source: 'bwiki',
           message:
             pageSnap.state === 'OPEN'
-              ? `BWIKI API search and CDN page reads are in cooldown (${apiSnap.retryAfterSeconds}s remaining). Only local cache or Fandom remains available.`
-              : `BWIKI API search is in cooldown (${apiSnap.retryAfterSeconds}s remaining). Direct CDN page reads and local cache remain available.`,
-          retry_after_seconds: apiSnap.retryAfterSeconds,
+              ? 'BWIKI API search and CDN page reads are in cooldown. Only local cache or Fandom remains available—do NOT retry source="bwiki" or lang="zh" in this turn; switch to Fandom with English terms.'
+              : 'BWIKI API search is in cooldown. Do NOT repeat this search or call lang="zh" in this turn; direct CDN page reads for known exact titles and Fandom remain available.',
+          retry_after_seconds: combinedRetryAfter,
         });
 
         await tryCooldownCdnFallback(baseBwikiQuery);
@@ -1828,8 +1941,10 @@ export class LoreSearchEngine {
         !topParsed &&
         topResult.source_site === 'fandom' &&
         !fandomFailed &&
+        !attemptedFandomParses.has(normalizeLookupKey(topResult.title)) &&
         this.circuitBreaker.getSnapshot('fandom').state !== 'OPEN'
       ) {
+        attemptedFandomParses.add(normalizeLookupKey(topResult.title));
         try {
           topParsed = await this.fetchAndParse('fandom', topResult.title);
           if (topParsed) {
@@ -1841,8 +1956,11 @@ export class LoreSearchEngine {
             topResult.revision_id = topParsed.revision_id;
             topResult.revision_timestamp = topParsed.revision_timestamp;
             topResult.preliminary_provenance = computePrimaryProvenance(topParsed);
-            if (!topResult.snippet && topParsed.lead_summary) {
-              topResult.snippet = truncateSummary(topParsed.lead_summary, 500);
+            if (!topResult.snippet) {
+              const recovered = extractPageSnippetText(topParsed);
+              if (recovered) {
+                topResult.snippet = recovered;
+              }
             }
             if (!topResult.cross_lang_titles && topParsed.cross_lang_titles) {
               topResult.cross_lang_titles = topParsed.cross_lang_titles;
@@ -1888,6 +2006,82 @@ export class LoreSearchEngine {
       }
     }
 
+    // Backfill empty snippets on high-confidence Fandom items (e.g. rank #1 behind a BWIKI direct hit
+    // or pages whose MediaWiki search snippet was empty due to infobox-heavy leads).
+    let fandomEmptySnippetBackfills = 0;
+    for (const item of mergedResults) {
+      if (item.snippet || item.source_site !== 'fandom') {
+        continue;
+      }
+      const existingParsed =
+        parsedPagesByKey.get(item.entry_id) ??
+        parsedPagesByKey.get(`fandom:${item.title}`) ??
+        null;
+      if (existingParsed) {
+        const recovered = extractPageSnippetText(existingParsed);
+        if (recovered) {
+          item.snippet = recovered;
+        }
+        continue;
+      }
+      if (
+        item.confidence === 'high' &&
+        includeTopOutline &&
+        fandomEmptySnippetBackfills < 1 &&
+        !fandomFailed &&
+        !attemptedFandomParses.has(normalizeLookupKey(item.title)) &&
+        this.circuitBreaker.getSnapshot('fandom').state !== 'OPEN'
+      ) {
+        fandomEmptySnippetBackfills += 1;
+        attemptedFandomParses.add(normalizeLookupKey(item.title));
+        try {
+          const parsedItem = await this.fetchAndParse('fandom', item.title);
+          if (parsedItem) {
+            parsedPagesByKey.set(parsedItem.entry_id, parsedItem);
+            parsedPagesByKey.set(`fandom:${item.title}`, parsedItem);
+            const recovered = extractPageSnippetText(parsedItem);
+            if (recovered) {
+              item.snippet = recovered;
+            }
+            item.is_disambiguation = parsedItem.is_disambiguation;
+            item.disambiguation_targets = parsedItem.disambiguation_targets;
+            item.game_version = parsedItem.game_version;
+            item.revision_id = parsedItem.revision_id;
+            item.revision_timestamp = parsedItem.revision_timestamp;
+            item.preliminary_provenance = computePrimaryProvenance(parsedItem);
+            if (!item.cross_lang_titles && parsedItem.cross_lang_titles) {
+              item.cross_lang_titles = parsedItem.cross_lang_titles;
+            }
+            for (const w of parsedItem.warnings) {
+              addWarning(w);
+            }
+          }
+        } catch (err) {
+          if (
+            err instanceof ProviderError &&
+            (err.code === 'SOURCE_TIMEOUT' ||
+              err.code === 'RATE_LIMITED_COOLDOWN' ||
+              err.code === 'WAF_BLOCKED')
+          ) {
+            fandomFailed = true;
+            degraded = true;
+            addWarning({
+              code:
+                err.code === 'RATE_LIMITED_COOLDOWN' ||
+                err.code === 'WAF_BLOCKED'
+                  ? 'CIRCUIT_BREAKER_OPEN'
+                  : 'SOURCE_DEGRADED',
+              source: 'fandom',
+              message: err.message,
+              ...(err.retryAfterSeconds !== undefined
+                ? { retry_after_seconds: err.retryAfterSeconds }
+                : {}),
+            });
+          }
+        }
+      }
+    }
+
     // Determine transparent query-rewrite & scope metadata (IMP-02)
     const effectiveQuery =
       fallbackApplied.effective_query ??
@@ -1926,13 +2120,42 @@ export class LoreSearchEngine {
       }
     }
 
-    // Zero-match structured diagnostics (IMP-02)
+    // Zero-match structured diagnostics (IMP-02 + single-sided cooldown guidance)
     let zeroMatchDiagnostics: ZeroMatchDiagnostics | null = null;
     if (mergedResults.length === 0) {
+      const bwikiApiSnapNow = this.circuitBreaker.getSnapshot('bwiki_api');
+      const bwikiPageSnapNow = this.circuitBreaker.getSnapshot('bwiki_page');
+      const fandomSnapNow = this.circuitBreaker.getSnapshot('fandom');
+      const bwikiFailedWithCooldown =
+        bwikiCompletelyFailed &&
+        (bwikiApiSnapNow.state === 'OPEN' || bwikiPageSnapNow.state === 'OPEN');
+      const fandomFailedWithCooldown =
+        fandomCompletelyFailed && fandomSnapNow.state === 'OPEN';
+      const bwikiCoolingOnlyFandomHealthy =
+        bwikiEnabled &&
+        bwikiFailedWithCooldown &&
+        fandomEnabled &&
+        !fandomFailed &&
+        rawMergedResults.length === 0 &&
+        hasCjk(normalizedQuery);
+      const fandomCoolingOnlyBwikiHealthy =
+        fandomEnabled &&
+        fandomFailedWithCooldown &&
+        bwikiEnabled &&
+        !bwikiCompletelyFailed &&
+        rawMergedResults.length === 0 &&
+        !hasCjk(normalizedQuery);
+
       const scopeParts: string[] = [
         `sources=[${sourcesQueried.join(', ') || 'none'}]`,
         `scope=${searchScope}`,
       ];
+      if (bwikiEnabled && bwikiFailedWithCooldown) {
+        scopeParts.push('bwiki=cooldown');
+      }
+      if (fandomEnabled && fandomFailedWithCooldown) {
+        scopeParts.push('fandom=cooldown');
+      }
       if (requestedEntryTypes) {
         scopeParts.push(
           `entry_types=[${Array.from(requestedEntryTypes).join(', ')}]`,
@@ -1941,6 +2164,16 @@ export class LoreSearchEngine {
       const checkedScope = scopeParts.join('; ');
 
       const suggestions: string[] = [];
+      if (bwikiCoolingOnlyFandomHealthy) {
+        suggestions.push(
+          'Chinese source (BWIKI) is temporarily in cooldown, so only Fandom (English) was searched—zero hits for a Chinese query do NOT mean the entry does not exist. Do NOT retry lang="zh" during cooldown; search with the English official name/keyword on Fandom (lang="en") or try again later.',
+        );
+      } else if (fandomCoolingOnlyBwikiHealthy) {
+        suggestions.push(
+          'English source (Fandom) is temporarily in cooldown, so only BWIKI (Chinese) was searched—zero hits for an English query do NOT mean the entry does not exist. Do NOT retry lang="en" during cooldown; search with the Chinese title on BWIKI (lang="zh") or try again later.',
+        );
+      }
+
       if (requestedEntryTypes && rawMergedResults.length > 0) {
         const sampleExcluded = excludedByEntryType
           .slice(0, 3)
@@ -1970,11 +2203,19 @@ export class LoreSearchEngine {
       };
 
       const hasDegradedSource = bwikiApiFailed || bwikiPageFailed || fandomFailed;
+      let noMatchMessage: string;
+      if (bwikiCoolingOnlyFandomHealthy) {
+        noMatchMessage = `Chinese source (BWIKI) is temporarily in cooldown so only Fandom (English) was searched (${checkedScope}); 0 matches for "${rawQuery}" do NOT mean the entry does not exist. Do NOT retry BWIKI or lang="zh" during cooldown—retry with an English term on Fandom (lang="en") or try again later, and do not fabricate canon details.`;
+      } else if (fandomCoolingOnlyBwikiHealthy) {
+        noMatchMessage = `English source (Fandom) is temporarily in cooldown so only BWIKI (Chinese) was searched (${checkedScope}); 0 matches for "${rawQuery}" do NOT mean the entry does not exist. Do NOT retry Fandom or lang="en" during cooldown—retry with a Chinese term on BWIKI (lang="zh") or try again later, and do not fabricate canon details.`;
+      } else if (hasDegradedSource) {
+        noMatchMessage = `No lore entries matched "${rawQuery}" in the currently available sources (${checkedScope}; another source was temporarily in cooldown). Do not infer or fabricate canon details.`;
+      } else {
+        noMatchMessage = `No lore entries matched "${rawQuery}" (${checkedScope}). Do not infer or fabricate canon details when no in-game source matches.`;
+      }
       addWarning({
         code: 'NO_SEARCH_MATCH',
-        message: hasDegradedSource
-          ? `No lore entries matched "${rawQuery}" in the currently available sources (${checkedScope}; another source was temporarily in cooldown). Do not infer or fabricate canon details.`
-          : `No lore entries matched "${rawQuery}" (${checkedScope}). Do not infer or fabricate canon details when no in-game source matches.`,
+        message: noMatchMessage,
       });
     }
 

@@ -7,6 +7,7 @@ import {
   systemClock,
 } from '../core/http/clock.js';
 import {
+  DEFAULT_BWIKI_LINKED_API_COOLDOWN_MS,
   SessionCircuitBreaker,
 } from '../core/http/circuit-breaker.js';
 import {
@@ -165,13 +166,22 @@ export class BwikiProvider implements LoreProvider {
     this.apiTimeoutMs = options.apiTimeoutMs ?? DEFAULT_BWIKI_API_TIMEOUT_MS;
   }
 
+  private buildApiCooldownMessage(retryAfterSeconds: number): string {
+    const pageOpen = this.circuitBreaker.getSnapshot('bwiki_page').state === 'OPEN';
+    if (pageOpen) {
+      return 'BWIKI API search and page reads are temporarily in cooldown. Do NOT retry source="bwiki" or lang="zh" in this turn—switch immediately to Fandom (source="fandom" / lang="en") or synthesize from already retrieved sources.';
+    }
+    return `BWIKI API search is temporarily in cooldown. Do NOT repeat this search or call lang="zh" in this turn—switch to Fandom (lang="en" / source="fandom") or read a known exact title directly (retry_after_seconds=${retryAfterSeconds}).`;
+  }
+
   private assertPageCircuitNotOpen(): void {
     const preCheck = this.circuitBreaker.getSnapshot('bwiki_page');
     if (preCheck.state === 'OPEN') {
       throw new ProviderError({
         code: 'RATE_LIMITED_COOLDOWN',
         source: 'bwiki',
-        message: `BWIKI page circuit breaker is open (${preCheck.lastReason ?? 'recent limit'}); retry after ${preCheck.retryAfterSeconds}s.`,
+        message:
+          'BWIKI page reads are temporarily in cooldown. Do NOT retry source="bwiki" in this turn—switch immediately to Fandom (source="fandom") or synthesize from already retrieved sources.',
         retryable: true,
         retryAfterSeconds: preCheck.retryAfterSeconds,
         circuitShortCircuit: true,
@@ -185,7 +195,7 @@ export class BwikiProvider implements LoreProvider {
       throw new ProviderError({
         code: 'RATE_LIMITED_COOLDOWN',
         source: 'bwiki',
-        message: `BWIKI API cooldown active (${preCheck.lastReason ?? 'rate limit'}); retry after ${preCheck.retryAfterSeconds}s.`,
+        message: this.buildApiCooldownMessage(preCheck.retryAfterSeconds),
         retryable: true,
         retryAfterSeconds: preCheck.retryAfterSeconds,
         circuitShortCircuit: true,
@@ -274,7 +284,8 @@ export class BwikiProvider implements LoreProvider {
         throw new ProviderError({
           code: 'RATE_LIMITED_COOLDOWN',
           source: 'bwiki',
-          message: `BWIKI page circuit breaker is open (${check.lastReason ?? 'recent limit'}); retry after ${check.retryAfterSeconds}s.`,
+          message:
+            'BWIKI page reads are temporarily in cooldown. Do NOT retry source="bwiki" in this turn—switch immediately to Fandom (source="fandom") or synthesize from already retrieved sources.',
           retryable: true,
           retryAfterSeconds: check.retryAfterSeconds,
           circuitShortCircuit: true,
@@ -375,17 +386,19 @@ export class BwikiProvider implements LoreProvider {
 
           if (response.status === 567 || response.status === 403) {
             markFailure(`http_${response.status}`);
-            // Asymmetric linkage: host-wide block on CDN page also cools down API channel
-            // so the same request or immediate follow-up never double-hits `/ys/api.php`.
-            this.circuitBreaker.recordFailure(
+            // Short protective linkage (15s): stops immediate follow-up bursts from
+            // double-hitting `/ys/api.php` without locking a healthy API channel for 180s.
+            this.circuitBreaker.recordLinkedCooldown(
               'bwiki_api',
               `linked_page_http_${response.status}`,
+              DEFAULT_BWIKI_LINKED_API_COOLDOWN_MS,
             );
             const snap = this.circuitBreaker.getSnapshot('bwiki_page');
             throw new ProviderError({
               code: 'WAF_BLOCKED',
               source: 'bwiki',
-              message: `BWIKI page returned HTTP ${response.status}; entering ${snap.retryAfterSeconds}s cooldown without retrying.`,
+              message:
+                'BWIKI page channel is temporarily rate-limited. Do NOT retry source="bwiki" in this turn—switch immediately to Fandom or synthesize from retrieved sources.',
               retryable: true,
               status: response.status,
               retryAfterSeconds: snap.retryAfterSeconds,
@@ -394,11 +407,17 @@ export class BwikiProvider implements LoreProvider {
 
           if (response.status === 429) {
             markFailure('http_429');
+            this.circuitBreaker.recordLinkedCooldown(
+              'bwiki_api',
+              'linked_page_http_429',
+              DEFAULT_BWIKI_LINKED_API_COOLDOWN_MS,
+            );
             const snap = this.circuitBreaker.getSnapshot('bwiki_page');
             throw new ProviderError({
               code: 'RATE_LIMITED_COOLDOWN',
               source: 'bwiki',
-              message: `BWIKI page returned HTTP 429; entering ${snap.retryAfterSeconds}s cooldown without retrying.`,
+              message:
+                'BWIKI page channel is temporarily rate-limited. Do NOT retry source="bwiki" in this turn—switch immediately to Fandom or synthesize from retrieved sources.',
               retryable: true,
               status: 429,
               retryAfterSeconds: snap.retryAfterSeconds,
@@ -488,7 +507,7 @@ export class BwikiProvider implements LoreProvider {
           throw new ProviderError({
             code: 'RATE_LIMITED_COOLDOWN',
             source: 'bwiki',
-            message: `BWIKI API cooldown active (${check.lastReason ?? 'rate limit'}); retry after ${check.retryAfterSeconds}s.`,
+            message: this.buildApiCooldownMessage(check.retryAfterSeconds),
             retryable: true,
             retryAfterSeconds: check.retryAfterSeconds,
             circuitShortCircuit: true,
@@ -542,7 +561,7 @@ export class BwikiProvider implements LoreProvider {
             throw new ProviderError({
               code: 'WAF_BLOCKED',
               source: 'bwiki',
-              message: `BWIKI API returned HTTP ${response.status}; entering ${snap.retryAfterSeconds}s cooldown without retrying.`,
+              message: this.buildApiCooldownMessage(snap.retryAfterSeconds),
               retryable: true,
               status: response.status,
               retryAfterSeconds: snap.retryAfterSeconds,
@@ -555,7 +574,7 @@ export class BwikiProvider implements LoreProvider {
             throw new ProviderError({
               code: 'RATE_LIMITED_COOLDOWN',
               source: 'bwiki',
-              message: `BWIKI API returned HTTP 429; entering ${snap.retryAfterSeconds}s cooldown without retrying.`,
+              message: this.buildApiCooldownMessage(snap.retryAfterSeconds),
               retryable: true,
               status: 429,
               retryAfterSeconds: snap.retryAfterSeconds,

@@ -347,38 +347,342 @@ interface KeywordSearchComputation {
   windows: KeywordWindowSlice[];
 }
 
-/**
- * Parses a keyword query string into case-insensitive OR search terms.
- */
-function parseKeywordTerms(keyword: string): Array<{ raw: string; normalized: string }> {
-  const rawParts = keyword
-    .split(/[\s　,，、|]+/)
-    .map((t) => t.trim())
-    .filter(Boolean);
+interface NormalizedKeywordToken {
+  raw: string;
+  normalized: string;
+  isShortAscii: boolean;
+}
 
-  const terms: Array<{ raw: string; normalized: string }> = [];
-  const seen = new Set<string>();
-  for (const raw of rawParts) {
-    const normalized = normalizeMiddleDot(normalizeInlineText(raw)).toLowerCase();
-    if (!normalized || seen.has(normalized)) {
+interface ParsedKeywordClause {
+  rawPhrase: string;
+  normalizedPhrase: string;
+  contentTerms: NormalizedKeywordToken[];
+}
+
+const ENGLISH_KEYWORD_STOPWORDS = new Set<string>([
+  'a',
+  'an',
+  'the',
+  'of',
+  'in',
+  'on',
+  'at',
+  'to',
+  'for',
+  'by',
+  'with',
+  'from',
+  'as',
+  'is',
+  'am',
+  'are',
+  'was',
+  'were',
+  'be',
+  'been',
+  'being',
+  'and',
+  'or',
+  'but',
+  'nor',
+  'not',
+  'so',
+  'yet',
+  'it',
+  'its',
+  'this',
+  'that',
+  'these',
+  'those',
+  'he',
+  'she',
+  'they',
+  'we',
+  'you',
+  'i',
+  'his',
+  'her',
+  'their',
+  'our',
+  'your',
+  'my',
+  'has',
+  'have',
+  'had',
+  'do',
+  'does',
+  'did',
+  'will',
+  'would',
+  'shall',
+  'should',
+  'can',
+  'could',
+  'may',
+  'might',
+  'must',
+  'into',
+  'onto',
+  'upon',
+  'about',
+  'above',
+  'below',
+  'over',
+  'under',
+  'between',
+  'through',
+  'during',
+  'before',
+  'after',
+  'than',
+  'then',
+  'there',
+  'here',
+  'when',
+  'where',
+  'who',
+  'whom',
+  'whose',
+  'which',
+  'what',
+  'how',
+  'if',
+  'all',
+  'any',
+  'both',
+  'each',
+  'more',
+  'most',
+  'some',
+  'such',
+  'no',
+  'only',
+  'same',
+  'very',
+  'just',
+]);
+
+function normalizeForKeywordMatch(text: string): string {
+  return normalizeMiddleDot(normalizeInlineText(text))
+    .replace(/[‘’]/g, "'")
+    .replace(/[“”]/g, '"')
+    .toLowerCase();
+}
+
+function stripWrapperPunctuation(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^["'‘’“”()[\]《》「」『』【】<>]+/, '')
+    .replace(/["'‘’“”()[\]《》「」『』【】<>.?!。？！：:;；]+$/, '')
+    .trim();
+}
+
+function isShortAsciiToken(normalized: string): boolean {
+  return normalized.length > 0 && normalized.length <= 2 && /^[a-z0-9]+$/.test(normalized);
+}
+
+function isAsciiWordChar(ch: string | undefined): boolean {
+  if (!ch) {
+    return false;
+  }
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95
+  );
+}
+
+function lineMatchesNormalizedToken(
+  normLine: string,
+  token: NormalizedKeywordToken,
+): boolean {
+  if (!token.isShortAscii) {
+    return normLine.includes(token.normalized);
+  }
+  let searchFrom = 0;
+  const needle = token.normalized;
+  while (searchFrom <= normLine.length - needle.length) {
+    const idx = normLine.indexOf(needle, searchFrom);
+    if (idx === -1) {
+      return false;
+    }
+    const prev = idx > 0 ? normLine[idx - 1] : undefined;
+    const next =
+      idx + needle.length < normLine.length
+        ? normLine[idx + needle.length]
+        : undefined;
+    if (!isAsciiWordChar(prev) && !isAsciiWordChar(next)) {
+      return true;
+    }
+    searchFrom = idx + 1;
+  }
+  return false;
+}
+
+/**
+ * Matches a normalized phrase in `normLine`, enforcing ASCII word boundaries on
+ * leading/trailing short ASCII tokens (e.g. `"Act I"` must not match `"Act II"` or `"act in"`).
+ */
+function lineMatchesNormalizedPhrase(normLine: string, phrase: string): boolean {
+  const words = phrase.split(/\s+/).filter(Boolean);
+  const firstWord = words[0] ?? '';
+  const lastWord = words[words.length - 1] ?? '';
+  const requireLeftBoundary = isShortAsciiToken(firstWord);
+  const requireRightBoundary = isShortAsciiToken(lastWord);
+
+  if (!requireLeftBoundary && !requireRightBoundary) {
+    return normLine.includes(phrase);
+  }
+
+  let searchFrom = 0;
+  while (searchFrom <= normLine.length - phrase.length) {
+    const idx = normLine.indexOf(phrase, searchFrom);
+    if (idx === -1) {
+      return false;
+    }
+    const prev = idx > 0 ? normLine[idx - 1] : undefined;
+    const next =
+      idx + phrase.length < normLine.length
+        ? normLine[idx + phrase.length]
+        : undefined;
+    const leftOk = !requireLeftBoundary || !isAsciiWordChar(prev);
+    const rightOk = !requireRightBoundary || !isAsciiWordChar(next);
+    if (leftOk && rightOk) {
+      return true;
+    }
+    searchFrom = idx + 1;
+  }
+  return false;
+}
+
+interface ParsedKeywordClauseWithMeta extends ParsedKeywordClause {
+  allStopwords: boolean;
+}
+
+/**
+ * Parses a keyword query into explicit OR clauses (when separated by `|`, `,`, `，`, `、`)
+ * or a single multi-word phrase/AND/OR clause, stripping outer wrapper punctuation and
+ * filtering high-frequency English stopwords from token-level matching so phrases like
+ * `"Seal of Chymical Marriage"` never match noise lines via `"of"`.
+ */
+function parseKeywordClauses(keyword: string): {
+  hasPipeOr: boolean;
+  hasCommaOr: boolean;
+  verbatimPhrase: { raw: string; normalized: string } | null;
+  clauses: ParsedKeywordClause[];
+  allContentTerms: NormalizedKeywordToken[];
+} {
+  const trimmedFull = stripWrapperPunctuation(keyword);
+  const hasPipeOr = keyword.includes('|');
+  const hasCommaOr = !hasPipeOr && /[,，、]/.test(keyword);
+  const hasExplicitOr = hasPipeOr || hasCommaOr;
+
+  const verbatimNorm = trimmedFull ? normalizeForKeywordMatch(trimmedFull) : '';
+  const verbatimPhrase =
+    hasCommaOr && verbatimNorm
+      ? { raw: trimmedFull, normalized: verbatimNorm }
+      : null;
+
+  const rawClauses = hasPipeOr
+    ? keyword
+        .split(/\|+/)
+        .map((c) => stripWrapperPunctuation(c))
+        .filter(Boolean)
+    : hasExplicitOr
+      ? keyword
+          .split(/[,，、]+/)
+          .map((c) => stripWrapperPunctuation(c))
+          .filter(Boolean)
+      : [trimmedFull].filter(Boolean);
+
+  const rawParsedClauses: ParsedKeywordClauseWithMeta[] = [];
+
+  for (const rawClause of rawClauses) {
+    const normalizedPhrase = normalizeForKeywordMatch(rawClause);
+    if (!normalizedPhrase) {
       continue;
     }
-    seen.add(normalized);
-    terms.push({ raw, normalized });
+
+    const rawWords = rawClause
+      .split(/[\s　]+/)
+      .map((w) => stripWrapperPunctuation(w))
+      .filter(Boolean);
+
+    const parsedWords: NormalizedKeywordToken[] = [];
+    const seenInClause = new Set<string>();
+    for (const raw of rawWords) {
+      const normalized = normalizeForKeywordMatch(raw);
+      if (!normalized || seenInClause.has(normalized)) {
+        continue;
+      }
+      seenInClause.add(normalized);
+      parsedWords.push({
+        raw,
+        normalized,
+        isShortAscii: isShortAsciiToken(normalized),
+      });
+    }
+
+    if (parsedWords.length === 0) {
+      continue;
+    }
+
+    const filtered = parsedWords.filter(
+      (w) => !ENGLISH_KEYWORD_STOPWORDS.has(w.normalized),
+    );
+    const allStopwords = filtered.length === 0;
+    // Guard: if every word was a stopword (e.g. `"the of"`), retain original words
+    const contentTerms = allStopwords ? parsedWords : filtered;
+
+    rawParsedClauses.push({
+      rawPhrase: rawClause,
+      normalizedPhrase,
+      contentTerms,
+      allStopwords,
+    });
   }
-  return terms;
+
+  // If multiple OR clauses exist and at least one has substantive non-stopword terms,
+  // drop purely stopword clauses (e.g. `"A, Seal of Chymical Marriage"` -> drop `"A"`).
+  const hasNonStopwordClause = rawParsedClauses.some((c) => !c.allStopwords);
+  const clauses: ParsedKeywordClause[] = hasNonStopwordClause
+    ? rawParsedClauses.filter((c) => !c.allStopwords)
+    : rawParsedClauses;
+
+  const allContentTerms: NormalizedKeywordToken[] = [];
+  const seenGlobal = new Set<string>();
+  for (const clause of clauses) {
+    for (const term of clause.contentTerms) {
+      if (!seenGlobal.has(term.normalized)) {
+        seenGlobal.add(term.normalized);
+        allContentTerms.push(term);
+      }
+    }
+  }
+
+  return { hasPipeOr, hasCommaOr, verbatimPhrase, clauses, allContentTerms };
 }
 
 /**
  * Builds merged surrounding line-level context windows (`±3` lines) around
- * case-insensitive OR keyword matches inside target sections.
+ * tiered keyword matches inside target sections:
+ * 0. Verbatim comma-title phrase check (preserves titles like `"O, Archon, Hear Me!"`);
+ * 1. Exact phrase match (enforcing short-ASCII boundaries like `"Act I"`);
+ * 2. Multi-word AND match (all non-stopword content terms on the same line);
+ *    - For explicit `|` OR clauses, each clause is evaluated independently at its best
+ *      matching tier (Phrase -> AND) before merging windows so a single-word hit never
+ *      suppresses a multi-word sibling clause;
+ * 3. Non-stopword OR fallback (guarantees high recall without English stopword noise).
  */
 function buildKeywordWindows(
   sections: ParsedSection[],
   keyword: string,
 ): KeywordSearchComputation {
-  const parsedTerms = parseKeywordTerms(keyword);
-  if (parsedTerms.length === 0) {
+  const { hasPipeOr, verbatimPhrase, clauses, allContentTerms } =
+    parseKeywordClauses(keyword);
+  if (clauses.length === 0 || allContentTerms.length === 0) {
     return {
       terms: [],
       matchedTerms: [],
@@ -387,68 +691,234 @@ function buildKeywordWindows(
     };
   }
 
-  const slices: KeywordWindowSlice[] = [];
-  const matchedTermsOrdered: string[] = [];
-  const matchedTermSet = new Set<string>();
-  let totalMatchedLines = 0;
-
-  for (const section of sections) {
+  const sectionLinesCache = sections.map((section) => {
     const lines = getSectionLines(section);
-    const hitIndices: number[] = [];
+    return {
+      section,
+      lines,
+      normLines: lines.map((l) => normalizeForKeywordMatch(l)),
+    };
+  });
 
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (!line) {
-        continue;
-      }
-      const normLine = normalizeMiddleDot(line).toLowerCase();
-      let lineMatched = false;
-      for (const term of parsedTerms) {
-        if (normLine.includes(term.normalized)) {
-          lineMatched = true;
-          if (!matchedTermSet.has(term.raw)) {
-            matchedTermSet.add(term.raw);
-            matchedTermsOrdered.push(term.raw);
+  const evaluateTier = (
+    matchLine: (normLine: string) => string[],
+  ): {
+    slices: KeywordWindowSlice[];
+    matchedTerms: string[];
+    totalMatchedLines: number;
+  } => {
+    const slices: KeywordWindowSlice[] = [];
+    const matchedTermsOrdered: string[] = [];
+    const matchedTermSet = new Set<string>();
+    let totalMatchedLines = 0;
+
+    for (const { section, lines, normLines } of sectionLinesCache) {
+      const hitIndices: number[] = [];
+
+      for (let i = 0; i < lines.length; i++) {
+        const normLine = normLines[i];
+        if (!normLine) {
+          continue;
+        }
+        const hits = matchLine(normLine);
+        if (hits.length > 0) {
+          hitIndices.push(i);
+          totalMatchedLines += 1;
+          for (const h of hits) {
+            if (!matchedTermSet.has(h)) {
+              matchedTermSet.add(h);
+              matchedTermsOrdered.push(h);
+            }
           }
         }
       }
-      if (lineMatched) {
-        hitIndices.push(i);
-        totalMatchedLines += 1;
+
+      if (hitIndices.length === 0) {
+        continue;
       }
-    }
 
-    if (hitIndices.length === 0) {
-      continue;
-    }
-
-    // Merge overlapping [start, end] line ranges
-    const ranges: Array<[number, number]> = [];
-    for (const hit of hitIndices) {
-      const start = Math.max(0, hit - KEYWORD_CONTEXT_RADIUS_LINES);
-      const end = Math.min(lines.length - 1, hit + KEYWORD_CONTEXT_RADIUS_LINES);
-      const prev = ranges[ranges.length - 1];
-      if (prev && start <= prev[1] + 1) {
-        prev[1] = Math.max(prev[1], end);
-      } else {
-        ranges.push([start, end]);
+      // Merge overlapping [start, end] line ranges
+      const ranges: Array<[number, number]> = [];
+      for (const hit of hitIndices) {
+        const start = Math.max(0, hit - KEYWORD_CONTEXT_RADIUS_LINES);
+        const end = Math.min(lines.length - 1, hit + KEYWORD_CONTEXT_RADIUS_LINES);
+        const prev = ranges[ranges.length - 1];
+        if (prev && start <= prev[1] + 1) {
+          prev[1] = Math.max(prev[1], end);
+        } else {
+          ranges.push([start, end]);
+        }
       }
-    }
 
-    ranges.forEach(([start, end], idx) => {
-      slices.push({
-        section,
-        lines: lines.slice(start, end + 1),
-        windowIndex: idx,
+      ranges.forEach(([start, end], idx) => {
+        slices.push({
+          section,
+          lines: lines.slice(start, end + 1),
+          windowIndex: idx,
+        });
       });
-    });
+    }
+
+    return {
+      slices,
+      matchedTerms: matchedTermsOrdered,
+      totalMatchedLines,
+    };
+  };
+
+  // Tier 0: Verbatim comma-containing title/quote phrase match before splitting on `,`
+  if (verbatimPhrase) {
+    const verbatimTier = evaluateTier((normLine) =>
+      lineMatchesNormalizedPhrase(normLine, verbatimPhrase.normalized)
+        ? [verbatimPhrase.raw]
+        : [],
+    );
+    if (verbatimTier.totalMatchedLines > 0) {
+      return {
+        terms: [verbatimPhrase.raw],
+        matchedTerms: verbatimTier.matchedTerms,
+        totalMatchedLines: verbatimTier.totalMatchedLines,
+        windows: verbatimTier.slices,
+      };
+    }
   }
 
+  const clauseMatchesPhrase = (
+    normLine: string,
+    clause: ParsedKeywordClause,
+  ): boolean => {
+    const singleToken =
+      clause.contentTerms.length === 1 && !/\s/.test(clause.normalizedPhrase)
+        ? clause.contentTerms[0]
+        : null;
+    return singleToken
+      ? lineMatchesNormalizedToken(normLine, singleToken)
+      : lineMatchesNormalizedPhrase(normLine, clause.normalizedPhrase);
+  };
+
+  // Explicit `|` OR mode: evaluate each clause at its own best tier (Phrase -> AND)
+  // so a single-word match in one clause does not suppress a multi-word AND hit in a sibling clause.
+  if (hasPipeOr && clauses.length > 1) {
+    const clauseModes = clauses.map((clause) => {
+      const hasPhraseHit = sectionLinesCache.some(({ normLines }) =>
+        normLines.some((nl) => nl && clauseMatchesPhrase(nl, clause)),
+      );
+      if (hasPhraseHit) {
+        return { clause, mode: 'phrase' as const };
+      }
+      if (clause.contentTerms.length >= 2) {
+        const hasAndHit = sectionLinesCache.some(({ normLines }) =>
+          normLines.some(
+            (nl) =>
+              nl &&
+              clause.contentTerms.every((t) => lineMatchesNormalizedToken(nl, t)),
+          ),
+        );
+        if (hasAndHit) {
+          return { clause, mode: 'and' as const };
+        }
+      }
+      return { clause, mode: 'none' as const };
+    });
+
+    if (clauseModes.some((cm) => cm.mode !== 'none')) {
+      const combinedPipeTier = evaluateTier((normLine) => {
+        const hits: string[] = [];
+        for (const { clause, mode } of clauseModes) {
+          if (mode === 'phrase' && clauseMatchesPhrase(normLine, clause)) {
+            hits.push(clause.rawPhrase);
+          } else if (
+            mode === 'and' &&
+            clause.contentTerms.every((t) =>
+              lineMatchesNormalizedToken(normLine, t),
+            )
+          ) {
+            for (const t of clause.contentTerms) {
+              hits.push(t.raw);
+            }
+          }
+        }
+        return hits;
+      });
+      if (combinedPipeTier.totalMatchedLines > 0) {
+        return {
+          terms: clauses.map((c) => c.rawPhrase),
+          matchedTerms: combinedPipeTier.matchedTerms,
+          totalMatchedLines: combinedPipeTier.totalMatchedLines,
+          windows: combinedPipeTier.slices,
+        };
+      }
+    }
+  }
+
+  // Tier 1: Exact phrase match (for multi-word clauses or explicit OR phrases)
+  const hasMultiWordClause = clauses.some(
+    (c) => c.contentTerms.length > 1 || /\s/.test(c.normalizedPhrase),
+  );
+  if (hasMultiWordClause) {
+    const phraseTier = evaluateTier((normLine) => {
+      const hits: string[] = [];
+      for (const clause of clauses) {
+        if (clauseMatchesPhrase(normLine, clause)) {
+          hits.push(clause.rawPhrase);
+        }
+      }
+      return hits;
+    });
+    if (phraseTier.totalMatchedLines > 0) {
+      return {
+        terms: clauses.map((c) => c.rawPhrase),
+        matchedTerms: phraseTier.matchedTerms,
+        totalMatchedLines: phraseTier.totalMatchedLines,
+        windows: phraseTier.slices,
+      };
+    }
+
+    // Tier 2: Multi-word AND match (all non-stopword content terms in a clause on the same line)
+    const andClauses = clauses.filter((c) => c.contentTerms.length >= 2);
+    if (andClauses.length > 0) {
+      const andTier = evaluateTier((normLine) => {
+        const hits: string[] = [];
+        for (const clause of andClauses) {
+          if (
+            clause.contentTerms.every((term) =>
+              lineMatchesNormalizedToken(normLine, term),
+            )
+          ) {
+            for (const term of clause.contentTerms) {
+              hits.push(term.raw);
+            }
+          }
+        }
+        return hits;
+      });
+      if (andTier.totalMatchedLines > 0) {
+        return {
+          terms: allContentTerms.map((t) => t.raw),
+          matchedTerms: andTier.matchedTerms,
+          totalMatchedLines: andTier.totalMatchedLines,
+          windows: andTier.slices,
+        };
+      }
+    }
+  }
+
+  // Tier 3: Filtered content-term OR fallback
+  const orTier = evaluateTier((normLine) => {
+    const hits: string[] = [];
+    for (const term of allContentTerms) {
+      if (lineMatchesNormalizedToken(normLine, term)) {
+        hits.push(term.raw);
+      }
+    }
+    return hits;
+  });
+
   return {
-    terms: parsedTerms.map((t) => t.raw),
-    matchedTerms: matchedTermsOrdered,
-    totalMatchedLines,
-    windows: slices,
+    terms: allContentTerms.map((t) => t.raw),
+    matchedTerms: orTier.matchedTerms,
+    totalMatchedLines: orTier.totalMatchedLines,
+    windows: orTier.slices,
   };
 }
 

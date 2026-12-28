@@ -999,7 +999,8 @@ export class LoreRelationEngine {
         addWarning({
           code: 'BWIKI_API_COOLDOWN_ACTIVE',
           source: 'bwiki',
-          message: `BWIKI API is in cooldown (${bwikiApiSnap.retryAfterSeconds}s remaining); skipping BWIKI relation API requests.`,
+          message:
+            'BWIKI API is in cooldown; skipping BWIKI relation API requests. Do NOT retry lang="zh" in this turn—use Fandom with English terms or synthesize from available results.',
           retry_after_seconds: bwikiApiSnap.retryAfterSeconds,
         });
       } else {
@@ -1472,19 +1473,52 @@ export class LoreRelationEngine {
       });
     }
 
-    // --- Step 4b: Deterministic Batch Category Enrichment for Fandom when `entry_types` is active ---
-    // Uses 1 single MediaWiki `prop=categories` batch call (up to 50 titles) to replace brittle
-    // snippet heuristics with real wiki categories and eliminate `entry_types` false negatives.
+    // --- Step 4b: Deterministic Batch Category Enrichment for Fandom Candidates ---
+    // Prioritizes co-occurring & top-signal candidates into a single <=20-title
+    // `prop=categories` batch call (staying below MediaWiki's 500-row cap) to replace
+    // brittle snippet heuristics with real wiki categories and propagate any circuit trip.
     if (
-      requestedEntryTypes &&
       fandomCandidatesMap.size > 0 &&
       !fandomFailed &&
       this.fandomProvider.getPageCategories
     ) {
-      const fandomTitles = Array.from(fandomCandidatesMap.values()).map(
-        (c) => c.title,
+      const prioritizedFandomTitles = Array.from(fandomCandidatesMap.values())
+        .sort((a, b) => {
+          if (a.co_entity_matched !== b.co_entity_matched) {
+            return a.co_entity_matched ? -1 : 1;
+          }
+          const sigDiff =
+            SIGNAL_RANK[b.relation_signal] - SIGNAL_RANK[a.relation_signal];
+          if (sigDiff !== 0) {
+            return sigDiff;
+          }
+          const confDiff =
+            CONFIDENCE_RANK[b.confidence] - CONFIDENCE_RANK[a.confidence];
+          if (confDiff !== 0) {
+            return confDiff;
+          }
+          return a.orderIndex - b.orderIndex;
+        })
+        .slice(0, 20)
+        .map((c) => c.title);
+
+      const fandomWasOpenBefore =
+        this.circuitBreaker.getSnapshot('fandom').state === 'OPEN';
+      const catsMap = await this.fandomProvider.getPageCategories(
+        prioritizedFandomTitles,
       );
-      const catsMap = await this.fandomProvider.getPageCategories(fandomTitles);
+      const fandomSnapAfter = this.circuitBreaker.getSnapshot('fandom');
+      if (!fandomWasOpenBefore && fandomSnapAfter.state === 'OPEN') {
+        fandomFailed = true;
+        degraded = true;
+        addWarning({
+          code: 'CIRCUIT_BREAKER_OPEN',
+          source: 'fandom',
+          message:
+            'Fandom category lookup entered cooldown; returning available relation candidates with heuristic entry types.',
+          retry_after_seconds: fandomSnapAfter.retryAfterSeconds,
+        });
+      }
       if (catsMap.size > 0) {
         for (const cand of fandomCandidatesMap.values()) {
           const cats = catsMap.get(cand.title.toLowerCase());
@@ -1662,11 +1696,44 @@ export class LoreRelationEngine {
           .join(', ');
         excludedNote = ` Note: ${excludedOtherByType.length} uncategorized candidate(s) (e.g. ${sample}) could not be verified without fetching full pages; retry without entry_types to inspect them.`;
       }
+      let cooldownMismatchNote = '';
+      const bwikiIsCooldown =
+        this.circuitBreaker.getSnapshot('bwiki_api').state === 'OPEN' ||
+        bwikiLastError?.code === 'RATE_LIMITED_COOLDOWN' ||
+        bwikiLastError?.code === 'WAF_BLOCKED';
+      const fandomIsCooldown =
+        this.circuitBreaker.getSnapshot('fandom').state === 'OPEN' ||
+        fandomLastError?.code === 'RATE_LIMITED_COOLDOWN' ||
+        fandomLastError?.code === 'WAF_BLOCKED';
+
+      if (
+        bwikiEnabled &&
+        bwikiFailed &&
+        !bwikiSucceeded &&
+        fandomEnabled &&
+        !fandomFailed &&
+        hasCjk(normalizedEntity)
+      ) {
+        cooldownMismatchNote = bwikiIsCooldown
+          ? ' Note: Chinese source (BWIKI) is temporarily in cooldown so only Fandom (English) was searched—zero hits for a Chinese entity do NOT mean no related entries exist. Do NOT retry BWIKI/lang="zh" during cooldown; retry with an English entity name on Fandom (lang="en") or try again later.'
+          : ' Note: Chinese source (BWIKI) was temporarily unavailable so only Fandom (English) was searched—zero hits for a Chinese entity do NOT mean no related entries exist. Retry with an English entity name on Fandom (lang="en") or try again later.';
+      } else if (
+        fandomEnabled &&
+        fandomFailed &&
+        !fandomSucceeded &&
+        bwikiEnabled &&
+        !bwikiFailed &&
+        !hasCjk(normalizedEntity)
+      ) {
+        cooldownMismatchNote = fandomIsCooldown
+          ? ' Note: English source (Fandom) is temporarily in cooldown so only BWIKI (Chinese) was searched—zero hits for an English entity do NOT mean no related entries exist. Do NOT retry Fandom/lang="en" during cooldown; retry with a Chinese entity name on BWIKI (lang="zh") or try again later.'
+          : ' Note: English source (Fandom) was temporarily unavailable so only BWIKI (Chinese) was searched—zero hits for an English entity do NOT mean no related entries exist. Retry with a Chinese entity name on BWIKI (lang="zh") or try again later.';
+      }
       addWarning({
         code: 'NO_SEARCH_MATCH',
         message: normalizedCoEntity
-          ? `No related entries found matching "${normalizedEntity}" with co_entity "${normalizedCoEntity}"${requestedEntryTypes ? ` in entry_types [${Array.from(requestedEntryTypes).join(', ')}]` : ''}.${excludedNote}`
-          : `No related entries found for "${normalizedEntity}"${requestedEntryTypes ? ` in entry_types [${Array.from(requestedEntryTypes).join(', ')}]` : ''}.${excludedNote}`,
+          ? `No related entries found matching "${normalizedEntity}" with co_entity "${normalizedCoEntity}"${requestedEntryTypes ? ` in entry_types [${Array.from(requestedEntryTypes).join(', ')}]` : ''}.${excludedNote}${cooldownMismatchNote}`
+          : `No related entries found for "${normalizedEntity}"${requestedEntryTypes ? ` in entry_types [${Array.from(requestedEntryTypes).join(', ')}]` : ''}.${excludedNote}${cooldownMismatchNote}`,
       });
     }
 

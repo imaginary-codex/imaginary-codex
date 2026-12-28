@@ -1874,4 +1874,323 @@ describe('Phase 2B: LoreSearchEngine 5-tier priority pipeline & cross-language a
     expect(enRes.data?.results[0]?.snippet.length).toBeGreaterThan(0);
     expect(validateSearchOutput(enRes)).toBe(true);
   });
+
+  it('v1.0 S2-1: decouples BWIKI CDN 567 backoff (30s) from healthy API (15s short cooldown), guides single-sided cooldown zero-hits, backfills empty Fandom snippets, and refines encyclopedia entry_type', async () => {
+    // 1. BWIKI CDN 567 triggers 30s page backoff + 15s linked API cooldown (API recovers after 15s, NOT locked 180s)
+    const clock = new VirtualClock(5_000_000);
+    const circuit = new SessionCircuitBreaker({ clock });
+    const transport = new MockTransport((req) => {
+      if (req.url.includes('/ys/api.php')) {
+        return jsonResponse({
+          query: {
+            search: [{ title: '霜钟古国', snippet: '虚构古国遗址词条。' }],
+          },
+        });
+      }
+      if (req.url.includes('wiki.biligame.com/ys/')) {
+        return htmlResponse('Blocked 567', 567);
+      }
+      if (req.url.includes('genshin-impact.fandom.com/api.php')) {
+        return jsonResponse({ query: { search: [] } });
+      }
+      return htmlResponse('Not found', 404);
+    });
+    const http = new CompliantHttpClient({ transport });
+    const engine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      circuitBreaker: circuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'both',
+      clock,
+    });
+
+    // Pure Chinese query while BWIKI CDN returns 567 and Fandom returns 0 hits:
+    // - BWIKI CDN enters 30s backoff, API enters 15s short linked cooldown (not 180s!)
+    // - Zero-match diagnostics explicitly warn that Chinese source is in cooldown & 0 hits != non-existent
+    const zhZeroDuringBwikiCooldown = await engine.search({
+      query: '未收录中文秘典',
+      lang: 'both',
+      include_top_outline: false,
+    });
+    expect(circuit.getSnapshot('bwiki_page').retryAfterSeconds).toBe(30);
+    expect(circuit.getSnapshot('bwiki_api').retryAfterSeconds).toBe(15);
+    expect(zhZeroDuringBwikiCooldown.error).toBeNull();
+    expect(zhZeroDuringBwikiCooldown.degraded).toBe(true);
+    expect(zhZeroDuringBwikiCooldown.data?.results).toEqual([]);
+    expect(
+      zhZeroDuringBwikiCooldown.data?.zero_match_diagnostics?.checked_scope,
+    ).toContain('bwiki=cooldown');
+    expect(
+      zhZeroDuringBwikiCooldown.data?.zero_match_diagnostics?.suggestions[0],
+    ).toContain('do NOT mean the entry does not exist');
+    expect(
+      zhZeroDuringBwikiCooldown.data?.zero_match_diagnostics?.suggestions[0],
+    ).toContain('Do NOT retry lang="zh"');
+    const noMatchWarn = zhZeroDuringBwikiCooldown.warnings.find(
+      (w) => w.code === 'NO_SEARCH_MATCH',
+    );
+    expect(noMatchWarn?.message).toContain('Chinese source (BWIKI)');
+    expect(noMatchWarn?.message).toContain('do NOT mean the entry does not exist');
+    expect(validateSearchOutput(zhZeroDuringBwikiCooldown)).toBe(true);
+
+    // After 16s (< 30s page backoff, << 180s old lock), BWIKI API recovers independently even for
+    // single-word CJK queries (no space!), with zero false CIRCUIT_BREAKER_OPEN or false cooldown zero-match!
+    clock.advance(16_000);
+    expect(circuit.getSnapshot('bwiki_page').state).toBe('OPEN');
+    expect(circuit.getSnapshot('bwiki_api').state).toBe('HALF_OPEN');
+
+    const apiRecoveredSingleWord = await engine.search({
+      query: '霜钟古国',
+      lang: 'zh',
+      include_top_outline: false,
+    });
+    expect(apiRecoveredSingleWord.error).toBeNull();
+    expect(apiRecoveredSingleWord.degraded).toBe(false);
+    expect(
+      apiRecoveredSingleWord.warnings.some(
+        (w) => w.code === 'CIRCUIT_BREAKER_OPEN',
+      ),
+    ).toBe(false);
+    expect(apiRecoveredSingleWord.data?.results[0]?.title).toBe('霜钟古国');
+    expect(circuit.getSnapshot('bwiki_api').state).toBe('CLOSED');
+    expect(validateSearchOutput(apiRecoveredSingleWord)).toBe(true);
+
+    // Single-word CJK zero-hit while API is healthy (CDN still OPEN) must NOT falsely claim "only Fandom was searched"
+    const emptyApiTransport = new MockTransport((req) => {
+      if (req.url.includes('/ys/api.php') || req.url.includes('genshin-impact.fandom.com')) {
+        return jsonResponse({ query: { search: [] } });
+      }
+      return htmlResponse('Blocked 567', 567);
+    });
+    const recoveryClock = new VirtualClock(5_500_000);
+    const recoveryCircuit = new SessionCircuitBreaker({ clock: recoveryClock });
+    recoveryCircuit.recordFailure('bwiki_page', 'http_567'); // 30s OPEN
+    recoveryCircuit.recordLinkedCooldown('bwiki_api', 'linked_page_http_567', 15_000); // 15s OPEN
+    // While both are OPEN (t=0), bwiki_api error must NOT suggest reading exact BWIKI titles directly
+    const recoveryBwiki = new BwikiProvider({
+      httpClient: new CompliantHttpClient({ transport: emptyApiTransport }),
+      circuitBreaker: recoveryCircuit,
+      clock: recoveryClock,
+    });
+    await expect(recoveryBwiki.search('测试', 5)).rejects.toThrow(
+      /Do NOT retry source="bwiki"/,
+    );
+    await expect(recoveryBwiki.search('测试', 5)).rejects.not.toThrow(
+      /read a known exact title directly/,
+    );
+    // Advance to t=16s: API is HALF_OPEN while CDN is still OPEN
+    recoveryClock.advance(16_000);
+    const recoveryEngine = new LoreSearchEngine({
+      bwikiProvider: recoveryBwiki,
+      fandomProvider: new FandomProvider({
+        httpClient: new CompliantHttpClient({ transport: emptyApiTransport }),
+        circuitBreaker: recoveryCircuit,
+        clock: recoveryClock,
+      }),
+      circuitBreaker: recoveryCircuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'both',
+      clock: recoveryClock,
+    });
+    const cleanZeroAfterApiRecover = await recoveryEngine.search({
+      query: '不存在的秘典',
+      lang: 'both',
+      include_top_outline: false,
+    });
+    expect(cleanZeroAfterApiRecover.degraded).toBe(false);
+    expect(
+      cleanZeroAfterApiRecover.data?.zero_match_diagnostics?.checked_scope,
+    ).not.toContain('bwiki=cooldown');
+    expect(
+      cleanZeroAfterApiRecover.warnings.find((w) => w.code === 'NO_SEARCH_MATCH')
+        ?.message,
+    ).not.toContain('only Fandom (English) was searched');
+    expect(validateSearchOutput(cleanZeroAfterApiRecover)).toBe(true);
+
+    // 2. Fandom empty snippet backfill: redirectsnippet fallback AND rank-#1 high-confidence Fandom backfill (even when lead is empty)
+    const snipClock = new VirtualClock(6_000_000);
+    const snipCircuit = new SessionCircuitBreaker({ clock: snipClock });
+    const bwikiHtml =
+      '<script>RLCONF={"wgTitle":"星穹银匙","wgCategories":["任务道具"],"wgRevisionId":701};</script><div class="mw-parser-output"><p>星穹银匙中文简介。</p></div>';
+    const fandomNoLeadHtml =
+      '<div class="mw-parser-output"><h2><span class="mw-headline" id="Description">Description</span></h2><p>An ornate silver key recovered from the sunken observatory vault.</p></div>';
+    const snipTransport = new MockTransport((req) => {
+      const parsed = new URL(req.url);
+      if (parsed.hostname === 'wiki.biligame.com' && parsed.pathname === `/ys/${encodeURIComponent('星穹银匙')}`) {
+        return htmlResponse(bwikiHtml, 200);
+      }
+      if (parsed.hostname === 'genshin-impact.fandom.com') {
+        if (parsed.searchParams.get('list') === 'search') {
+          expect(parsed.searchParams.get('srprop')).toContain('redirectsnippet');
+          const q = parsed.searchParams.get('srsearch') ?? '';
+          if (q === 'Redirect Target') {
+            return jsonResponse({
+              query: {
+                search: [
+                  {
+                    title: 'Canonical Vault',
+                    snippet: '',
+                    sectionsnippet: '',
+                    redirectsnippet: 'Redirected from Redirect Target',
+                  },
+                ],
+              },
+            });
+          }
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: 'Starfall Silver Key',
+                  snippet: '',
+                  sectionsnippet: '',
+                  titlesnippet: '',
+                },
+              ],
+            },
+          });
+        }
+        if (parsed.searchParams.get('action') === 'parse') {
+          return jsonResponse({
+            parse: {
+              title: 'Starfall Silver Key',
+              revid: 9201,
+              categories: [{ category: 'Quest_Items' }],
+              text: fandomNoLeadHtml,
+            },
+          });
+        }
+      }
+      return htmlResponse('Not found', 404);
+    });
+    const snipHttp = new CompliantHttpClient({ transport: snipTransport });
+    const snipFandom = new FandomProvider({
+      httpClient: snipHttp,
+      circuitBreaker: snipCircuit,
+      clock: snipClock,
+    });
+    const redirHits = await snipFandom.search('Redirect Target', 5);
+    expect(redirHits[0]?.snippet).toBe('Redirected from Redirect Target');
+
+    const snipEngine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: snipHttp, circuitBreaker: snipCircuit, clock: snipClock }),
+      fandomProvider: snipFandom,
+      circuitBreaker: snipCircuit,
+      aliasRegistry: AliasRegistry.fromEntries([
+        { canonical_zh: '星穹银匙', canonical_en: 'Starfall Silver Key' },
+      ]),
+      configuredSources: 'both',
+      clock: snipClock,
+    });
+    const bothSnipRes = await snipEngine.search({
+      query: '星穹银匙',
+      lang: 'both',
+      include_top_outline: true,
+    });
+    expect(bothSnipRes.error).toBeNull();
+    const fandomItem = bothSnipRes.data?.results.find(
+      (r) => r.source_site === 'fandom',
+    );
+    expect(fandomItem?.title).toBe('Starfall Silver Key');
+    expect(fandomItem?.snippet).toContain('ornate silver key recovered');
+    expect(validateSearchOutput(bothSnipRes)).toBe(true);
+
+    // 3. Encyclopedia overview entry_type refinement (no snippet-citation hijacking + R2 real-title regressions)
+    expect(
+      inferCandidateEntryType(
+        'Narzissenkreuz Ordo',
+        'A secret society mentioned in the World Quest series and various readable books.',
+      ),
+    ).toBe('other');
+    expect(
+      inferCandidateEntryType(
+        '提瓦特时间线',
+        '整理自多本游戏内书籍与魔神任务，见于《日月前事》与圣遗物描述。',
+      ),
+    ).toBe('other');
+    expect(
+      inferCandidateEntryType(
+        "Khaenri'ah",
+        'An ancient underground nation described in the artifact set and Archon Quests.',
+      ),
+    ).toBe('location');
+    expect(
+      inferCandidateEntryType('霜钟之顶', '祝圣秘境，掉落圣遗物。'),
+    ).toBe('location');
+    expect(
+      inferCandidateEntryType(
+        '提瓦特游览指南',
+        '《提瓦特游览指南》是一本游戏内书籍，由艾莉丝撰写。',
+      ),
+    ).toBe('book');
+    expect(
+      inferCandidateEntryType(
+        'Teyvat Travel Guide',
+        'Written by Alice, detailing Mondstadt and Liyue.',
+      ),
+    ).toBe('book');
+    expect(
+      inferCandidateEntryType(
+        'Hexenzirkel',
+        'Hexenzirkel is an organization of mages. Mona is a playable Hydro character affiliated with it.',
+      ),
+    ).toBe('other');
+    expect(
+      inferCandidateEntryType(
+        '日月前事',
+        '收录于白夜国馆藏的书籍，记载了法涅斯与原初之人的故事。',
+      ),
+    ).toBe('book');
+    expect(
+      inferCandidateEntryType(
+        '愚人众',
+        '愚人众是至冬国组织，其执行官在多段魔神任务中活跃。',
+      ),
+    ).toBe('other');
+    expect(
+      inferCandidateEntryType(
+        'Chronicles of the Sea of Bygone Eras',
+        'An ancient historical volume.',
+      ),
+    ).toBe('book');
+
+    // 4. R2 P1-3: Fandom NOT_FOUND during top_entry_preview does NOT double-fetch in empty-snippet backfill
+    let missingParseCalls = 0;
+    const noDupClock = new VirtualClock(7_000_000);
+    const noDupCircuit = new SessionCircuitBreaker({ clock: noDupClock });
+    const noDupTransport = new MockTransport((req) => {
+      const parsed = new URL(req.url);
+      if (parsed.searchParams.get('list') === 'search') {
+        return jsonResponse({
+          query: {
+            search: [{ title: 'Ghost Entry', snippet: '' }],
+          },
+        });
+      }
+      if (parsed.searchParams.get('action') === 'parse') {
+        missingParseCalls += 1;
+        return jsonResponse({
+          error: { code: 'missingtitle', info: 'The page does not exist.' },
+        });
+      }
+      return htmlResponse('Not found', 404);
+    });
+    const noDupHttp = new CompliantHttpClient({ transport: noDupTransport });
+    const noDupEngine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: noDupHttp, circuitBreaker: noDupCircuit, clock: noDupClock }),
+      fandomProvider: new FandomProvider({ httpClient: noDupHttp, circuitBreaker: noDupCircuit, clock: noDupClock }),
+      circuitBreaker: noDupCircuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'en',
+      clock: noDupClock,
+    });
+    const noDupRes = await noDupEngine.search({
+      query: 'Ghost Entry',
+      lang: 'en',
+      include_top_outline: true,
+    });
+    expect(noDupRes.error).toBeNull();
+    expect(missingParseCalls).toBe(1);
+  });
 });
