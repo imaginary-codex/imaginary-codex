@@ -27,6 +27,7 @@ import {
   type HttpTransport,
   type SearchLoreOutput,
 } from '../src/index.js';
+import { isProtocolMcpError } from '../src/mcp/server.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.resolve(__dirname, './fixtures');
@@ -2192,5 +2193,150 @@ describe('Phase 2B: LoreSearchEngine 5-tier priority pipeline & cross-language a
     });
     expect(noDupRes.error).toBeNull();
     expect(missingParseCalls).toBe(1);
+  });
+
+  it('S2-1b: maps MediaWiki internal_api_error_* to retryable SOURCE_TIMEOUT without tripping circuit or protocol isError, and keeps t=16s Tier 3 bridge clean', async () => {
+    // 1. Fandom & BWIKI internal_api_error_* -> SOURCE_TIMEOUT (non-protocol MCP error, circuit stays CLOSED)
+    const errClock = new VirtualClock(8_000_000);
+    const errCircuit = new SessionCircuitBreaker({ clock: errClock });
+    const errTransport = new MockTransport((req) => {
+      if (req.url.includes('genshin-impact.fandom.com')) {
+        return jsonResponse({
+          error: {
+            code: 'internal_api_error_Fandom\\UnifiedSearch\\Gateway\\FailedToCallUnifiedSearch',
+            info: '[abc123] Exception caught: Failed to call UnifiedSearch',
+          },
+        });
+      }
+      if (req.url.includes('/ys/api.php')) {
+        return jsonResponse({
+          error: {
+            code: 'internal_api_error_MediaWiki\\TimeoutException',
+            info: 'Upstream backend timed out',
+          },
+        });
+      }
+      return htmlResponse('Not found', 404);
+    });
+    const errHttp = new CompliantHttpClient({ transport: errTransport });
+    const errFandom = new FandomProvider({
+      httpClient: errHttp,
+      circuitBreaker: errCircuit,
+      clock: errClock,
+    });
+    const errBwiki = new BwikiProvider({
+      httpClient: errHttp,
+      circuitBreaker: errCircuit,
+      clock: errClock,
+    });
+
+    await expect(errFandom.search('Archon', 5)).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ProviderError &&
+        err.code === 'SOURCE_TIMEOUT' &&
+        err.retryable === true &&
+        isProtocolMcpError({ code: err.code }) === false,
+    );
+    expect(errCircuit.getSnapshot('fandom').state).toBe('CLOSED');
+
+    await expect(errBwiki.search('魔神', 5)).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ProviderError &&
+        err.code === 'SOURCE_TIMEOUT' &&
+        err.retryable === true &&
+        isProtocolMcpError({ code: err.code }) === false,
+    );
+    expect(errCircuit.getSnapshot('bwiki_api').state).toBe('CLOSED');
+
+    // 2. t=16s recovery window (bwiki_page OPEN, bwiki_api HALF_OPEN) with Tier 3 #Other_Languages bridge + Tier 4 API success -> degraded=false & zero CIRCUIT_BREAKER_OPEN
+    const bridgeClock = new VirtualClock(8_500_000);
+    const bridgeCircuit = new SessionCircuitBreaker({ clock: bridgeClock });
+    bridgeCircuit.recordFailure('bwiki_page', 'http_567'); // 30s OPEN
+    bridgeCircuit.recordLinkedCooldown('bwiki_api', 'linked_page_http_567', 15_000); // 15s OPEN
+    bridgeClock.advance(16_000);
+    expect(bridgeCircuit.getSnapshot('bwiki_page').state).toBe('OPEN');
+    expect(bridgeCircuit.getSnapshot('bwiki_api').state).toBe('HALF_OPEN');
+
+    const fandomBridgeHtml =
+      '<div class="mw-parser-output"><p>A secret society in Fontaine.</p>' +
+      '<h2><span class="mw-headline" id="Other_Languages">Other Languages</span></h2>' +
+      '<table><tr><th>Language</th><th>Official Name</th></tr>' +
+      '<tr><td>Chinese (Simplified)</td><td>水仙十字结社</td></tr></table></div>';
+
+    const bridgeTransport = new MockTransport((req) => {
+      const parsed = new URL(req.url);
+      if (parsed.hostname === 'genshin-impact.fandom.com') {
+        if (parsed.searchParams.get('list') === 'search') {
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: 'Narzissenkreuz Ordo',
+                  snippet: 'A secret society in Fontaine.',
+                },
+              ],
+            },
+          });
+        }
+        if (parsed.searchParams.get('action') === 'parse') {
+          return jsonResponse({
+            parse: {
+              title: 'Narzissenkreuz Ordo',
+              revid: 9901,
+              categories: [{ category: 'Organizations' }],
+              text: fandomBridgeHtml,
+            },
+          });
+        }
+      }
+      if (
+        parsed.hostname === 'wiki.biligame.com' &&
+        parsed.pathname === '/ys/api.php'
+      ) {
+        return jsonResponse({
+          query: {
+            search: [
+              {
+                title: '水仙十字结社',
+                snippet: '枫丹历史上的秘密结社。',
+              },
+            ],
+          },
+        });
+      }
+      return htmlResponse('Unexpected CDN hit during OPEN window', 567);
+    });
+
+    const bridgeHttp = new CompliantHttpClient({ transport: bridgeTransport });
+    const bridgeEngine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({
+        httpClient: bridgeHttp,
+        circuitBreaker: bridgeCircuit,
+        clock: bridgeClock,
+      }),
+      fandomProvider: new FandomProvider({
+        httpClient: bridgeHttp,
+        circuitBreaker: bridgeCircuit,
+        clock: bridgeClock,
+      }),
+      circuitBreaker: bridgeCircuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'both',
+      clock: bridgeClock,
+    });
+
+    const res = await bridgeEngine.search({
+      query: 'Narzissenkreuz Ordo',
+      lang: 'both',
+      include_top_outline: false,
+    });
+    expect(res.error).toBeNull();
+    expect(res.degraded).toBe(false);
+    expect(
+      res.warnings.some((w) => w.code === 'CIRCUIT_BREAKER_OPEN'),
+    ).toBe(false);
+    expect(res.data?.bilingual_anchor?.zh).toBe('水仙十字结社');
+    expect(res.data?.results.some((r) => r.source_site === 'bwiki' && r.title === '水仙十字结社')).toBe(true);
+    expect(validateSearchOutput(res)).toBe(true);
   });
 });

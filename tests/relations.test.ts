@@ -1409,4 +1409,124 @@ describe('v0.2 Phase 3: find_lore_relations (IMP-04 + U6, zero aliases.yaml reli
       degradedCatRes.warnings.some((w) => w.code === 'CIRCUIT_BREAKER_OPEN'),
     ).toBe(true);
   });
+
+  it('S2-1b: suppresses false Chinese zero-hit cooldown note when alias/Fandom found filtered candidates, and surfaces excluded item candidates in single-entity book mode', async () => {
+    const cacheDir = await makeTempDir();
+    const clock = new VirtualClock(1_700_050_000_000);
+
+    const transport = new RecordingMockTransport((req) => {
+      const parsed = new URL(req.url);
+      if (parsed.hostname === 'wiki.biligame.com') {
+        return { status: 567, headers: {}, body: 'BWIKI cooldown 567' };
+      }
+      if (parsed.hostname === 'genshin-impact.fandom.com') {
+        const list = parsed.searchParams.get('list');
+        const prop = parsed.searchParams.get('prop');
+        const action = parsed.searchParams.get('action');
+
+        if (list === 'search') {
+          const q = parsed.searchParams.get('srsearch') ?? '';
+          if (q.includes('Before Sun and Moon')) {
+            return {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                query: {
+                  search: [
+                    { title: 'Enkanomiya', snippet: 'Mentions Before Sun and Moon.' },
+                  ],
+                },
+              }),
+            };
+          }
+          if (q.includes('Istaroth')) {
+            return {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                query: {
+                  search: [
+                    { title: 'Before Sun and Moon', snippet: 'Mentions Istaroth, the Shade of Time.' },
+                  ],
+                },
+              }),
+            };
+          }
+        }
+        if (list === 'backlinks') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ query: { backlinks: [] } }),
+          };
+        }
+        if (action === 'parse') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              error: { code: 'missingtitle', info: 'No page' },
+            }),
+          };
+        }
+        if (prop === 'categories') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              query: {
+                pages: [
+                  { title: 'Enkanomiya', categories: [{ title: 'Category:Regions' }] },
+                  { title: 'Before Sun and Moon', categories: [{ title: 'Category:Quest Items' }] },
+                ],
+              },
+            }),
+          };
+        }
+      }
+      return { status: 404, headers: {}, body: 'Not found' };
+    });
+
+    const service = new LoreService({
+      config: loadRuntimeConfig({
+        IMAGINARY_CODEX_CACHE_DIR: cacheDir,
+        IMAGINARY_CODEX_SOURCES: 'both',
+      }),
+      transport,
+      aliasRegistry: AliasRegistry.fromEntries([
+        { canonical_zh: '日月前事', canonical_en: 'Before Sun and Moon' },
+      ]),
+      clock,
+    });
+
+    // 1. BWIKI fails (567), Fandom finds `Enkanomiya` [location] via alias, filtered out by `entry_types: ['weapon']`:
+    //    must NOT falsely claim "only Fandom (English) was searched—zero hits for a Chinese entity"
+    const aliasFilteredRes = await service.findLoreRelations({
+      entity: '日月前事',
+      lang: 'both',
+      entry_types: ['weapon'],
+    });
+    expect(validateRelations(aliasFilteredRes)).toBe(true);
+    expect(aliasFilteredRes.data?.relations).toEqual([]);
+    const aliasNoMatchMsg =
+      aliasFilteredRes.warnings.find((w) => w.code === 'NO_SEARCH_MATCH')
+        ?.message ?? '';
+    expect(aliasNoMatchMsg).not.toContain('only Fandom (English) was searched');
+    expect(aliasNoMatchMsg).toContain('Enkanomiya');
+
+    // 2. Single-entity mode (no `co_entity`): `entry_types: ['book']` excludes `Before Sun and Moon` [item]
+    //    classified via Step 4b `prop=categories`; `NO_SEARCH_MATCH` must surface the excluded `item` sample
+    const singleEntityRes = await service.findLoreRelations({
+      entity: 'Istaroth',
+      lang: 'en',
+      entry_types: ['book'],
+    });
+    expect(validateRelations(singleEntityRes)).toBe(true);
+    expect(singleEntityRes.data?.relations).toEqual([]);
+    const singleNoMatchMsg =
+      singleEntityRes.warnings.find((w) => w.code === 'NO_SEARCH_MATCH')
+        ?.message ?? '';
+    expect(singleNoMatchMsg).toContain('"Before Sun and Moon" [item]');
+    expect(singleNoMatchMsg).toContain('include "item"');
+  });
 });

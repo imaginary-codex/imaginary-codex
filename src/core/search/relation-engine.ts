@@ -1446,29 +1446,38 @@ export class LoreRelationEngine {
             ? ' BWIKI is healthy—switch immediately to lang="both" or lang="zh" instead of retrying Fandom.'
             : '';
 
+      const safeSingleErrorCode =
+        singleError?.code === 'PARSE_ERROR'
+          ? 'SOURCE_TIMEOUT'
+          : singleError?.code;
+
       return createEnvelope<FindLoreRelationsData, 'find_lore_relations'>({
         tool: 'find_lore_relations',
         degraded: true,
         sources_queried: sourcesQueried,
         sources_skipped: sourcesSkipped,
         warnings,
-        error: singleError
-          ? {
-              code: singleError.code,
-              source: singleError.source,
-              message: `${singleError.message}${altHint}`,
-              retryable: singleError.retryable,
-              ...(singleError.retryAfterSeconds !== undefined
-                ? { retry_after_seconds: singleError.retryAfterSeconds }
-                : {}),
-            }
-          : {
-              code: 'ALL_SOURCES_UNAVAILABLE',
-              source: null,
-              message:
-                'All enabled lore sources are currently unavailable or in cooldown.',
-              retryable: true,
-            },
+        error:
+          singleError && safeSingleErrorCode
+            ? {
+                code: safeSingleErrorCode,
+                source: singleError.source,
+                message: `${singleError.message}${altHint}`,
+                retryable:
+                  safeSingleErrorCode === 'SOURCE_TIMEOUT'
+                    ? true
+                    : singleError.retryable,
+                ...(singleError.retryAfterSeconds !== undefined
+                  ? { retry_after_seconds: singleError.retryAfterSeconds }
+                  : {}),
+              }
+            : {
+                code: 'ALL_SOURCES_UNAVAILABLE',
+                source: null,
+                message:
+                  'All enabled lore sources are currently unavailable or in cooldown.',
+                retryable: true,
+              },
         data: null,
       });
     }
@@ -1534,25 +1543,22 @@ export class LoreRelationEngine {
     }
 
     // --- Step 5: Filter by `entry_types`, Rank, Balance Sources, & Build Co-Occurrence Summary ---
-    const excludedCoMatchedByType: Array<{ title: string; entry_type: EntryType }> = [];
-    const excludedOtherByType: Array<{ title: string; entry_type: EntryType }> = [];
+    const excludedByType: Array<{
+      title: string;
+      entry_type: EntryType;
+      co_entity_matched: boolean;
+    }> = [];
     const filterAndSort = (
       pool: Iterable<InternalRelationCandidate>,
     ): InternalRelationCandidate[] => {
       const arr: InternalRelationCandidate[] = [];
       for (const item of pool) {
         if (requestedEntryTypes && !requestedEntryTypes.has(item.entry_type)) {
-          if (item.co_entity_matched) {
-            excludedCoMatchedByType.push({
-              title: item.title,
-              entry_type: item.entry_type,
-            });
-          } else if (item.entry_type === 'other') {
-            excludedOtherByType.push({
-              title: item.title,
-              entry_type: item.entry_type,
-            });
-          }
+          excludedByType.push({
+            title: item.title,
+            entry_type: item.entry_type,
+            co_entity_matched: item.co_entity_matched,
+          });
           continue;
         }
         arr.push(item);
@@ -1671,9 +1677,14 @@ export class LoreRelationEngine {
 
     if (relations.length === 0) {
       let excludedNote = '';
-      if (requestedEntryTypes && excludedCoMatchedByType.length > 0) {
+      if (requestedEntryTypes && excludedByType.length > 0) {
+        const coMatchedExcluded = excludedByType.filter(
+          (e) => e.co_entity_matched,
+        );
+        const pool =
+          coMatchedExcluded.length > 0 ? coMatchedExcluded : excludedByType;
         // Prioritize adjacent primary carriers (e.g. `item` when searching `book`, like `Before Sun and Moon`)
-        const prioritized = [...excludedCoMatchedByType].sort((a, b) => {
+        const prioritized = [...pool].sort((a, b) => {
           const score = (t: EntryType) =>
             requestedEntryTypes.has('book') && t === 'item'
               ? 3
@@ -1688,15 +1699,19 @@ export class LoreRelationEngine {
           .slice(0, 4)
           .map((e) => `"${e.title}" [${e.entry_type}]`)
           .join(', ');
-        excludedNote = ` Note: ${excludedCoMatchedByType.length} co-occurring candidate(s) had other/unverified types (${sample}) and were excluded by entry_types; retry without entry_types or include "item" to inspect them.`;
-      } else if (requestedEntryTypes && excludedOtherByType.length > 0) {
-        const sample = excludedOtherByType
-          .slice(0, 3)
-          .map((e) => `"${e.title}"`)
-          .join(', ');
-        excludedNote = ` Note: ${excludedOtherByType.length} uncategorized candidate(s) (e.g. ${sample}) could not be verified without fetching full pages; retry without entry_types to inspect them.`;
+        const includeItemHint =
+          requestedEntryTypes.has('book') &&
+          pool.some((e) => e.entry_type === 'item')
+            ? ' or include "item"'
+            : '';
+        excludedNote =
+          coMatchedExcluded.length > 0
+            ? ` Note: ${coMatchedExcluded.length} co-occurring candidate(s) had other/unverified types (${sample}) and were excluded by entry_types; retry without entry_types${includeItemHint} to inspect them.`
+            : ` Note: ${excludedByType.length} candidate(s) had other types (${sample}) and were excluded by entry_types; retry without entry_types${includeItemHint} to inspect them.`;
       }
       let cooldownMismatchNote = '';
+      const hasAnyRawCandidates =
+        fandomCandidatesMap.size > 0 || bwikiCandidatesMap.size > 0;
       const bwikiIsCooldown =
         this.circuitBreaker.getSnapshot('bwiki_api').state === 'OPEN' ||
         bwikiLastError?.code === 'RATE_LIMITED_COOLDOWN' ||
@@ -1707,6 +1722,8 @@ export class LoreRelationEngine {
         fandomLastError?.code === 'WAF_BLOCKED';
 
       if (
+        !hasAnyRawCandidates &&
+        !Boolean(entityAlias?.canonical_en || bilingualAnchor?.en) &&
         bwikiEnabled &&
         bwikiFailed &&
         !bwikiSucceeded &&
@@ -1718,6 +1735,8 @@ export class LoreRelationEngine {
           ? ' Note: Chinese source (BWIKI) is temporarily in cooldown so only Fandom (English) was searched—zero hits for a Chinese entity do NOT mean no related entries exist. Do NOT retry BWIKI/lang="zh" during cooldown; retry with an English entity name on Fandom (lang="en") or try again later.'
           : ' Note: Chinese source (BWIKI) was temporarily unavailable so only Fandom (English) was searched—zero hits for a Chinese entity do NOT mean no related entries exist. Retry with an English entity name on Fandom (lang="en") or try again later.';
       } else if (
+        !hasAnyRawCandidates &&
+        !Boolean(entityAlias?.canonical_zh || bilingualAnchor?.zh) &&
         fandomEnabled &&
         fandomFailed &&
         !fandomSucceeded &&

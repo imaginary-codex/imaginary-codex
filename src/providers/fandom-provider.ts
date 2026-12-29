@@ -394,6 +394,23 @@ export class FandomProvider implements LoreProvider {
                 retryAfterSeconds: snap.retryAfterSeconds,
               });
             }
+            const mwCodeLower = mwCode.toLowerCase();
+            if (
+              mwCodeLower.startsWith('internal_api_error_') ||
+              mwCodeLower === 'readonly' ||
+              mwCodeLower.includes('timeout') ||
+              mwCodeLower.includes('backend') ||
+              mwCodeLower.includes('unavailable')
+            ) {
+              throw new ProviderError({
+                code: 'SOURCE_TIMEOUT',
+                source: 'fandom',
+                message:
+                  parsed.error.info ??
+                  `Fandom API transient backend error: ${mwCode}`,
+                retryable: true,
+              });
+            }
             markSuccess();
             throw new ProviderError({
               code: 'PARSE_ERROR',

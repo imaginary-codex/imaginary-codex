@@ -166,12 +166,12 @@ export class BwikiProvider implements LoreProvider {
     this.apiTimeoutMs = options.apiTimeoutMs ?? DEFAULT_BWIKI_API_TIMEOUT_MS;
   }
 
-  private buildApiCooldownMessage(retryAfterSeconds: number): string {
+  private buildApiCooldownMessage(_retryAfterSeconds?: number): string {
     const pageOpen = this.circuitBreaker.getSnapshot('bwiki_page').state === 'OPEN';
     if (pageOpen) {
       return 'BWIKI API search and page reads are temporarily in cooldown. Do NOT retry source="bwiki" or lang="zh" in this turn—switch immediately to Fandom (source="fandom" / lang="en") or synthesize from already retrieved sources.';
     }
-    return `BWIKI API search is temporarily in cooldown. Do NOT repeat this search or call lang="zh" in this turn—switch to Fandom (lang="en" / source="fandom") or read a known exact title directly (retry_after_seconds=${retryAfterSeconds}).`;
+    return 'BWIKI API search is temporarily in cooldown. Do NOT repeat this search or call lang="zh" in this turn—switch to Fandom (lang="en" / source="fandom") or read a known exact title directly.';
   }
 
   private assertPageCircuitNotOpen(): void {
@@ -618,6 +618,23 @@ export class BwikiProvider implements LoreProvider {
                 message: payload.error.info ?? `BWIKI API reported ${mwCode}.`,
                 retryable: true,
                 retryAfterSeconds: snap.retryAfterSeconds,
+              });
+            }
+            const mwCodeLower = mwCode.toLowerCase();
+            if (
+              mwCodeLower.startsWith('internal_api_error_') ||
+              mwCodeLower === 'readonly' ||
+              mwCodeLower.includes('timeout') ||
+              mwCodeLower.includes('backend') ||
+              mwCodeLower.includes('unavailable')
+            ) {
+              throw new ProviderError({
+                code: 'SOURCE_TIMEOUT',
+                source: 'bwiki',
+                message:
+                  payload.error.info ??
+                  `BWIKI API transient backend error: ${mwCode}`,
+                retryable: true,
               });
             }
             markSuccess();

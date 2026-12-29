@@ -1298,8 +1298,15 @@ export class LoreSearchEngine {
                     };
 
                     // If BWIKI hasn't hit yet, probe CDN directly with anchored official ZH title
-                    if (!bwikiDirectPage && !bwikiPageFailed) {
-                      const directBridged = await tryDirectBwikiCdnProbe(bridgedZh);
+                    if (
+                      !bwikiDirectPage &&
+                      !bwikiPageFailed &&
+                      !bwikiPageSkippedForApiRecovery
+                    ) {
+                      const directBridged = await tryDirectBwikiCdnProbe(
+                        bridgedZh,
+                        { deferOpenWarningIfApiReady: true },
+                      );
                       if (directBridged) {
                         bwikiDirectPage = directBridged;
                         fallbackApplied = {
@@ -1308,6 +1315,7 @@ export class LoreSearchEngine {
                         };
                       } else if (
                         !bwikiPageFailed &&
+                        !bwikiPageSkippedForApiRecovery &&
                         aliasForBridged?.canonical_zh &&
                         normalizeLookupKey(aliasForBridged.canonical_zh) !==
                           normalizeLookupKey(bridgedZh)
@@ -1315,6 +1323,7 @@ export class LoreSearchEngine {
                         // Official ZH has no standalone BWIKI page, but alias points to its parent page + section_hint
                         const parentHit = await tryDirectBwikiCdnProbe(
                           aliasForBridged.canonical_zh,
+                          { deferOpenWarningIfApiReady: true },
                         );
                         if (parentHit) {
                           bwikiDirectPage = parentHit;
