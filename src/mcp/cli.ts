@@ -489,6 +489,26 @@ export async function runCli(
     );
     io.stdout(`  ${report.recommendationReason}`);
 
+    if (!report.probes.fandom.ok || !report.probes.bwiki.ok || !report.cache.ok) {
+      io.stdout('');
+      io.stdout('Troubleshooting:');
+      if (!report.probes.fandom.ok) {
+        io.stdout(
+          '  - Fandom unreachable: set HTTPS_PROXY / HTTP_PROXY if needed, or raise IMAGINARY_CODEX_FANDOM_TIMEOUT_MS (default: 6500).',
+        );
+      }
+      if (!report.probes.bwiki.ok) {
+        io.stdout(
+          '  - BWIKI unavailable: wait a few minutes and retry, or check NO_PROXY so wiki.biligame.com is not misrouted.',
+        );
+      }
+      if (!report.cache.ok) {
+        io.stdout(
+          '  - Cache not writable: set IMAGINARY_CODEX_CACHE_DIR=<writable-path> (or IMAGINARY_CODEX_CACHE_DISABLE=1 for memory-only mode).',
+        );
+      }
+    }
+
     return report.probes.bwiki.ok || report.probes.fandom.ok ? 0 : 1;
   }
 

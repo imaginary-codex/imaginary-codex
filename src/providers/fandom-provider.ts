@@ -240,7 +240,8 @@ export class FandomProvider implements LoreProvider {
       throw new ProviderError({
         code: 'RATE_LIMITED_COOLDOWN',
         source: 'fandom',
-        message: `Fandom circuit breaker is open (${preCheck.lastReason ?? 'recent failure'}); retry after ${preCheck.retryAfterSeconds}s.`,
+        message:
+          'Fandom is in session cooldown; do NOT retry source="fandom" or lang="en" in this turn—use BWIKI (zh) or already retrieved sources.',
         retryable: true,
         retryAfterSeconds: preCheck.retryAfterSeconds,
         circuitShortCircuit: true,
@@ -261,7 +262,8 @@ export class FandomProvider implements LoreProvider {
           throw new ProviderError({
             code: 'RATE_LIMITED_COOLDOWN',
             source: 'fandom',
-            message: `Fandom circuit breaker is open (${check.lastReason ?? 'recent failure'}); retry after ${check.retryAfterSeconds}s.`,
+            message:
+              'Fandom is in session cooldown; do NOT retry source="fandom" or lang="en" in this turn—use BWIKI (zh) or already retrieved sources.',
             retryable: true,
             retryAfterSeconds: check.retryAfterSeconds,
             circuitShortCircuit: true,
@@ -315,7 +317,8 @@ export class FandomProvider implements LoreProvider {
             throw new ProviderError({
               code: 'WAF_BLOCKED',
               source: 'fandom',
-              message: 'Fandom returned HTTP 403; entering session cooldown.',
+              message:
+                'Fandom entered session cooldown; do NOT retry source="fandom" or lang="en" in this turn—use BWIKI (zh) or already retrieved sources.',
               retryable: false,
               status: 403,
               retryAfterSeconds: snap.retryAfterSeconds,
@@ -328,7 +331,8 @@ export class FandomProvider implements LoreProvider {
             throw new ProviderError({
               code: 'RATE_LIMITED_COOLDOWN',
               source: 'fandom',
-              message: 'Fandom returned HTTP 429; entering session cooldown.',
+              message:
+                'Fandom entered session cooldown; do NOT retry source="fandom" or lang="en" in this turn—use BWIKI (zh) or already retrieved sources.',
               retryable: true,
               status: 429,
               retryAfterSeconds: snap.retryAfterSeconds,

@@ -1078,13 +1078,16 @@ export class LoreSearchEngine {
           bwikiPageHitRateLimit = true;
         }
         degraded = true;
+        const bwikiMsg = err.message.toLowerCase().includes('do not back-translate')
+          ? err.message
+          : `${err.message} If answering from English Fandom only, keep English wording/titles and do not back-translate into Chinese quotes.`;
         addWarning({
           code:
             err.code === 'RATE_LIMITED_COOLDOWN' || err.code === 'WAF_BLOCKED'
               ? 'CIRCUIT_BREAKER_OPEN'
               : 'SOURCE_DEGRADED',
           source: 'bwiki',
-          message: err.message,
+          message: bwikiMsg,
           ...(err.retryAfterSeconds !== undefined
             ? { retry_after_seconds: err.retryAfterSeconds }
             : {}),
@@ -1115,7 +1118,7 @@ export class LoreSearchEngine {
           code: 'CIRCUIT_BREAKER_OPEN',
           source: 'bwiki',
           message:
-            'BWIKI CDN page reads are in cooldown. Do NOT retry source="bwiki" or lang="zh" in this turn—switch immediately to Fandom or already retrieved sources.',
+            'BWIKI CDN page reads are in cooldown. Do NOT retry source="bwiki" or lang="zh" in this turn—switch immediately to Fandom or already retrieved sources. If answering from English Fandom only, keep English wording/titles and do not back-translate into Chinese quotes.',
           retry_after_seconds: pageSnap.retryAfterSeconds,
         });
         return null;
@@ -1192,7 +1195,8 @@ export class LoreSearchEngine {
         addWarning({
           code: 'CIRCUIT_BREAKER_OPEN',
           source: 'fandom',
-          message: `Fandom is in session cooldown (${fandomSnap.retryAfterSeconds}s remaining). Set IMAGINARY_CODEX_SOURCES=zh to use BWIKI only.`,
+          message:
+            'Fandom is in session cooldown; do NOT retry source="fandom" or lang="en" in this turn—use BWIKI (zh) or already retrieved sources.',
           retry_after_seconds: fandomSnap.retryAfterSeconds,
         });
       } else {
@@ -1213,16 +1217,16 @@ export class LoreSearchEngine {
           degraded = true;
           const retryAfter =
             err instanceof ProviderError ? err.retryAfterSeconds : undefined;
+          const isCooldownErr =
+            err instanceof ProviderError &&
+            (err.code === 'RATE_LIMITED_COOLDOWN' || err.code === 'WAF_BLOCKED');
           addWarning({
-            code:
-              err instanceof ProviderError &&
-              (err.code === 'RATE_LIMITED_COOLDOWN' || err.code === 'WAF_BLOCKED')
-                ? 'CIRCUIT_BREAKER_OPEN'
-                : 'SOURCE_DEGRADED',
+            code: isCooldownErr ? 'CIRCUIT_BREAKER_OPEN' : 'SOURCE_DEGRADED',
             source: 'fandom',
-            message:
-              err instanceof Error
-                ? `${err.message} Falling back to available sources (set IMAGINARY_CODEX_SOURCES=zh to skip Fandom).`
+            message: isCooldownErr
+              ? 'Fandom entered session cooldown; do NOT retry source="fandom" or lang="en" in this turn—use BWIKI (zh) or already retrieved sources.'
+              : err instanceof Error
+                ? `${err.message} Falling back to available sources.`
                 : 'Fandom search failed; falling back to available sources.',
             ...(retryAfter !== undefined
               ? { retry_after_seconds: retryAfter }
@@ -1437,8 +1441,8 @@ export class LoreSearchEngine {
           source: 'bwiki',
           message:
             pageSnap.state === 'OPEN'
-              ? 'BWIKI API search and CDN page reads are in cooldown. Only local cache or Fandom remains available—do NOT retry source="bwiki" or lang="zh" in this turn; switch to Fandom with English terms.'
-              : 'BWIKI API search is in cooldown. Do NOT repeat this search or call lang="zh" in this turn; direct CDN page reads for known exact titles and Fandom remain available.',
+              ? 'BWIKI API search and CDN page reads are in cooldown. Only local cache or Fandom remains available—do NOT retry source="bwiki" or lang="zh" in this turn; switch to Fandom with English terms. If answering from English Fandom only, keep English wording/titles and do not back-translate into Chinese quotes.'
+              : 'BWIKI API search is in cooldown. Do NOT repeat this search or call lang="zh" in this turn; direct CDN page reads for known exact titles and Fandom remain available. If answering from English Fandom only, keep English wording/titles and do not back-translate into Chinese quotes.',
           retry_after_seconds: combinedRetryAfter,
         });
 
@@ -1566,13 +1570,19 @@ export class LoreSearchEngine {
             (err.code === 'RATE_LIMITED_COOLDOWN' || err.code === 'WAF_BLOCKED');
           const retryAfter =
             err instanceof ProviderError ? err.retryAfterSeconds : undefined;
+          const rawBwikiApiMsg =
+            err instanceof Error
+              ? err.message
+              : 'BWIKI API search temporarily unavailable.';
+          const bwikiApiMsg = rawBwikiApiMsg
+            .toLowerCase()
+            .includes('do not back-translate')
+            ? rawBwikiApiMsg
+            : `${rawBwikiApiMsg} If answering from English Fandom only, keep English wording/titles and do not back-translate into Chinese quotes.`;
           addWarning({
             code: isCooldownErr ? 'BWIKI_API_COOLDOWN_ACTIVE' : 'SOURCE_DEGRADED',
             source: 'bwiki',
-            message:
-              err instanceof Error
-                ? err.message
-                : 'BWIKI API search temporarily unavailable.',
+            message: bwikiApiMsg,
             ...(retryAfter !== undefined
               ? { retry_after_seconds: retryAfter }
               : {}),
@@ -1645,8 +1655,8 @@ export class LoreSearchEngine {
                 : 'SOURCE_TIMEOUT',
               source: 'bwiki',
               message: bwikiCooldownActive
-                ? `BWIKI is currently in cooldown (${retryAfter}s remaining) and no exact cached/CDN page matched "${normalizedQuery}".${cdnNote}${altNote}`
-                : `BWIKI search temporarily failed for "${normalizedQuery}".${altNote}`,
+                ? `BWIKI is currently in cooldown and no exact cached/CDN page matched "${normalizedQuery}".${cdnNote}${altNote} If answering from English Fandom only, keep English wording/titles and do not back-translate into Chinese quotes.`
+                : `BWIKI search temporarily failed for "${normalizedQuery}".${altNote} If answering from English Fandom only, keep English wording/titles and do not back-translate into Chinese quotes.`,
               retryable: true,
               ...(bwikiCooldownActive ? { retry_after_seconds: retryAfter } : {}),
             },
@@ -1672,7 +1682,9 @@ export class LoreSearchEngine {
             error: {
               code: isCooldown ? 'RATE_LIMITED_COOLDOWN' : 'SOURCE_TIMEOUT',
               source: 'fandom',
-              message: `Fandom is temporarily unavailable${isCooldown ? ` (${fandomSnap.retryAfterSeconds}s cooldown)` : ''}.${altNote}`,
+              message: isCooldown
+                ? `Fandom is in session cooldown; do NOT retry source="fandom" or lang="en" in this turn.${altNote}`
+                : `Fandom is temporarily unavailable.${altNote}`,
               retryable: true,
               ...(isCooldown
                 ? { retry_after_seconds: fandomSnap.retryAfterSeconds }
@@ -2214,7 +2226,7 @@ export class LoreSearchEngine {
       const hasDegradedSource = bwikiApiFailed || bwikiPageFailed || fandomFailed;
       let noMatchMessage: string;
       if (bwikiCoolingOnlyFandomHealthy) {
-        noMatchMessage = `Chinese source (BWIKI) is temporarily in cooldown so only Fandom (English) was searched (${checkedScope}); 0 matches for "${rawQuery}" do NOT mean the entry does not exist. Do NOT retry BWIKI or lang="zh" during cooldown—retry with an English term on Fandom (lang="en") or try again later, and do not fabricate canon details.`;
+        noMatchMessage = `Chinese source (BWIKI) is temporarily in cooldown so only Fandom (English) was searched (${checkedScope}); 0 matches for "${rawQuery}" do NOT mean the entry does not exist. Do NOT retry BWIKI or lang="zh" during cooldown—retry with an English term on Fandom (lang="en") or try again later, and do not fabricate canon details. If answering from English Fandom only, keep English wording/titles and do not back-translate into Chinese quotes.`;
       } else if (fandomCoolingOnlyBwikiHealthy) {
         noMatchMessage = `English source (Fandom) is temporarily in cooldown so only BWIKI (Chinese) was searched (${checkedScope}); 0 matches for "${rawQuery}" do NOT mean the entry does not exist. Do NOT retry Fandom or lang="en" during cooldown—retry with a Chinese term on BWIKI (lang="zh") or try again later, and do not fabricate canon details.`;
       } else if (hasDegradedSource) {

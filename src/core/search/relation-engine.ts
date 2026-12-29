@@ -482,6 +482,9 @@ export class LoreRelationEngine {
         bwikiFailed = true;
         bwikiLastError = err;
         degraded = true;
+        const bwikiMsg = err.message.toLowerCase().includes('do not back-translate')
+          ? err.message
+          : `${err.message} If answering from English Fandom only, keep English wording/titles and do not back-translate into Chinese quotes.`;
         if (err.code === 'RATE_LIMITED_COOLDOWN' || err.code === 'WAF_BLOCKED') {
           addSkipped({
             source: 'bwiki',
@@ -493,7 +496,7 @@ export class LoreRelationEngine {
           addWarning({
             code: 'BWIKI_API_COOLDOWN_ACTIVE',
             source: 'bwiki',
-            message: err.message,
+            message: bwikiMsg,
             ...(err.retryAfterSeconds !== undefined
               ? { retry_after_seconds: err.retryAfterSeconds }
               : {}),
@@ -502,7 +505,7 @@ export class LoreRelationEngine {
           addWarning({
             code: 'SOURCE_DEGRADED',
             source: 'bwiki',
-            message: err.message,
+            message: bwikiMsg,
             ...(err.retryAfterSeconds !== undefined
               ? { retry_after_seconds: err.retryAfterSeconds }
               : {}),
@@ -536,7 +539,8 @@ export class LoreRelationEngine {
         fandomLastError = new ProviderError({
           code: 'RATE_LIMITED_COOLDOWN',
           source: 'fandom',
-          message: `Fandom is in session cooldown; retry after ${fandomSnap.retryAfterSeconds}s.`,
+          message:
+            'Fandom is in session cooldown; do NOT retry source="fandom" or lang="en" in this turn—use BWIKI (zh) or already retrieved sources.',
           retryable: true,
           retryAfterSeconds: fandomSnap.retryAfterSeconds,
           circuitShortCircuit: true,
@@ -549,7 +553,8 @@ export class LoreRelationEngine {
         addWarning({
           code: 'CIRCUIT_BREAKER_OPEN',
           source: 'fandom',
-          message: `Fandom is in session cooldown (${fandomSnap.retryAfterSeconds}s remaining); using available sources.`,
+          message:
+            'Fandom is in session cooldown; do NOT retry source="fandom" or lang="en" in this turn—use BWIKI (zh) or already retrieved sources.',
           retry_after_seconds: fandomSnap.retryAfterSeconds,
         });
       } else {
@@ -986,7 +991,8 @@ export class LoreRelationEngine {
         bwikiLastError = new ProviderError({
           code: 'RATE_LIMITED_COOLDOWN',
           source: 'bwiki',
-          message: `BWIKI API cooldown active; retry after ${bwikiApiSnap.retryAfterSeconds}s.`,
+          message:
+            'BWIKI API is in cooldown; do NOT retry lang="zh" in this turn—use Fandom with English terms or synthesize from available results. If answering from English Fandom only, keep English wording/titles and do not back-translate into Chinese quotes.',
           retryable: true,
           retryAfterSeconds: bwikiApiSnap.retryAfterSeconds,
           circuitShortCircuit: true,
@@ -1000,7 +1006,7 @@ export class LoreRelationEngine {
           code: 'BWIKI_API_COOLDOWN_ACTIVE',
           source: 'bwiki',
           message:
-            'BWIKI API is in cooldown; skipping BWIKI relation API requests. Do NOT retry lang="zh" in this turn—use Fandom with English terms or synthesize from available results.',
+            'BWIKI API is in cooldown; skipping BWIKI relation API requests. Do NOT retry lang="zh" in this turn—use Fandom with English terms or synthesize from available results. If answering from English Fandom only, keep English wording/titles and do not back-translate into Chinese quotes.',
           retry_after_seconds: bwikiApiSnap.retryAfterSeconds,
         });
       } else {
@@ -1246,6 +1252,11 @@ export class LoreRelationEngine {
                         err.code === 'WAF_BLOCKED')
                     ) {
                       degraded = true;
+                      const bwikiCdnMsg = err.message
+                        .toLowerCase()
+                        .includes('do not back-translate')
+                        ? err.message
+                        : `${err.message} If answering from English Fandom only, keep English wording/titles and do not back-translate into Chinese quotes.`;
                       addWarning({
                         code:
                           err.code === 'RATE_LIMITED_COOLDOWN' ||
@@ -1253,7 +1264,7 @@ export class LoreRelationEngine {
                             ? 'CIRCUIT_BREAKER_OPEN'
                             : 'SOURCE_DEGRADED',
                         source: 'bwiki',
-                        message: err.message,
+                        message: bwikiCdnMsg,
                         ...(err.retryAfterSeconds !== undefined
                           ? { retry_after_seconds: err.retryAfterSeconds }
                           : {}),
@@ -1732,8 +1743,8 @@ export class LoreRelationEngine {
         hasCjk(normalizedEntity)
       ) {
         cooldownMismatchNote = bwikiIsCooldown
-          ? ' Note: Chinese source (BWIKI) is temporarily in cooldown so only Fandom (English) was searched—zero hits for a Chinese entity do NOT mean no related entries exist. Do NOT retry BWIKI/lang="zh" during cooldown; retry with an English entity name on Fandom (lang="en") or try again later.'
-          : ' Note: Chinese source (BWIKI) was temporarily unavailable so only Fandom (English) was searched—zero hits for a Chinese entity do NOT mean no related entries exist. Retry with an English entity name on Fandom (lang="en") or try again later.';
+          ? ' Note: Chinese source (BWIKI) is temporarily in cooldown so only Fandom (English) was searched—zero hits for a Chinese entity do NOT mean no related entries exist. Do NOT retry BWIKI/lang="zh" during cooldown; retry with an English entity name on Fandom (lang="en") or try again later. If answering from English Fandom only, keep English wording/titles and do not back-translate into Chinese quotes.'
+          : ' Note: Chinese source (BWIKI) was temporarily unavailable so only Fandom (English) was searched—zero hits for a Chinese entity do NOT mean no related entries exist. Retry with an English entity name on Fandom (lang="en") or try again later. If answering from English Fandom only, keep English wording/titles and do not back-translate into Chinese quotes.';
       } else if (
         !hasAnyRawCandidates &&
         !Boolean(entityAlias?.canonical_zh || bilingualAnchor?.zh) &&

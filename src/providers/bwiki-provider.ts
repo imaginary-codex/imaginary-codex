@@ -166,12 +166,15 @@ export class BwikiProvider implements LoreProvider {
     this.apiTimeoutMs = options.apiTimeoutMs ?? DEFAULT_BWIKI_API_TIMEOUT_MS;
   }
 
+  private static readonly NO_BACK_TRANSLATE_REMINDER =
+    'If answering from English Fandom only, keep English wording/titles and do not back-translate into Chinese quotes.';
+
   private buildApiCooldownMessage(_retryAfterSeconds?: number): string {
     const pageOpen = this.circuitBreaker.getSnapshot('bwiki_page').state === 'OPEN';
     if (pageOpen) {
-      return 'BWIKI API search and page reads are temporarily in cooldown. Do NOT retry source="bwiki" or lang="zh" in this turn—switch immediately to Fandom (source="fandom" / lang="en") or synthesize from already retrieved sources.';
+      return `BWIKI API search and page reads are temporarily in cooldown. Do NOT retry source="bwiki" or lang="zh" in this turn—switch immediately to Fandom (source="fandom" / lang="en") or synthesize from already retrieved sources. ${BwikiProvider.NO_BACK_TRANSLATE_REMINDER}`;
     }
-    return 'BWIKI API search is temporarily in cooldown. Do NOT repeat this search or call lang="zh" in this turn—switch to Fandom (lang="en" / source="fandom") or read a known exact title directly.';
+    return `BWIKI API search is temporarily in cooldown. Do NOT repeat this search or call lang="zh" in this turn—switch to Fandom (lang="en" / source="fandom") or read a known exact title directly. ${BwikiProvider.NO_BACK_TRANSLATE_REMINDER}`;
   }
 
   private assertPageCircuitNotOpen(): void {
@@ -180,8 +183,7 @@ export class BwikiProvider implements LoreProvider {
       throw new ProviderError({
         code: 'RATE_LIMITED_COOLDOWN',
         source: 'bwiki',
-        message:
-          'BWIKI page reads are temporarily in cooldown. Do NOT retry source="bwiki" in this turn—switch immediately to Fandom (source="fandom") or synthesize from already retrieved sources.',
+        message: `BWIKI page reads are temporarily in cooldown. Do NOT retry source="bwiki" in this turn—switch immediately to Fandom (source="fandom") or synthesize from already retrieved sources. ${BwikiProvider.NO_BACK_TRANSLATE_REMINDER}`,
         retryable: true,
         retryAfterSeconds: preCheck.retryAfterSeconds,
         circuitShortCircuit: true,
@@ -218,7 +220,7 @@ export class BwikiProvider implements LoreProvider {
         new ProviderError({
           code: 'RATE_LIMITED_COOLDOWN',
           source: 'bwiki',
-          message: `Too many concurrent BWIKI requests queued (${this.hostRateLimiter.getPendingCount()}/${this.hostRateLimiter.maxQueueDepth}). Keep parallel batch size <=2 or switch to Fandom.`,
+          message: `Too many concurrent BWIKI requests queued (${this.hostRateLimiter.getPendingCount()}/${this.hostRateLimiter.maxQueueDepth}). Keep parallel batch size <=2 or switch to Fandom. ${BwikiProvider.NO_BACK_TRANSLATE_REMINDER}`,
           retryable: true,
           retryAfterSeconds: 3,
           circuitShortCircuit: true,
@@ -236,7 +238,7 @@ export class BwikiProvider implements LoreProvider {
           throw new ProviderError({
             code: 'RATE_LIMITED_COOLDOWN',
             source: 'bwiki',
-            message: `${err.message} Switch to Fandom or wait briefly before retrying BWIKI.`,
+            message: `${err.message} Switch to Fandom or wait briefly before retrying BWIKI. ${BwikiProvider.NO_BACK_TRANSLATE_REMINDER}`,
             retryable: true,
             retryAfterSeconds: 3,
             circuitShortCircuit: true,
@@ -284,8 +286,7 @@ export class BwikiProvider implements LoreProvider {
         throw new ProviderError({
           code: 'RATE_LIMITED_COOLDOWN',
           source: 'bwiki',
-          message:
-            'BWIKI page reads are temporarily in cooldown. Do NOT retry source="bwiki" in this turn—switch immediately to Fandom (source="fandom") or synthesize from already retrieved sources.',
+          message: `BWIKI page reads are temporarily in cooldown. Do NOT retry source="bwiki" in this turn—switch immediately to Fandom (source="fandom") or synthesize from already retrieved sources. ${BwikiProvider.NO_BACK_TRANSLATE_REMINDER}`,
           retryable: true,
           retryAfterSeconds: check.retryAfterSeconds,
           circuitShortCircuit: true,
@@ -397,8 +398,7 @@ export class BwikiProvider implements LoreProvider {
             throw new ProviderError({
               code: 'WAF_BLOCKED',
               source: 'bwiki',
-              message:
-                'BWIKI page channel is temporarily rate-limited. Do NOT retry source="bwiki" in this turn—switch immediately to Fandom or synthesize from retrieved sources.',
+              message: `BWIKI page channel is temporarily rate-limited. Do NOT retry source="bwiki" in this turn—switch immediately to Fandom or synthesize from retrieved sources. ${BwikiProvider.NO_BACK_TRANSLATE_REMINDER}`,
               retryable: true,
               status: response.status,
               retryAfterSeconds: snap.retryAfterSeconds,
@@ -416,8 +416,7 @@ export class BwikiProvider implements LoreProvider {
             throw new ProviderError({
               code: 'RATE_LIMITED_COOLDOWN',
               source: 'bwiki',
-              message:
-                'BWIKI page channel is temporarily rate-limited. Do NOT retry source="bwiki" in this turn—switch immediately to Fandom or synthesize from retrieved sources.',
+              message: `BWIKI page channel is temporarily rate-limited. Do NOT retry source="bwiki" in this turn—switch immediately to Fandom or synthesize from retrieved sources. ${BwikiProvider.NO_BACK_TRANSLATE_REMINDER}`,
               retryable: true,
               status: 429,
               retryAfterSeconds: snap.retryAfterSeconds,
@@ -615,7 +614,7 @@ export class BwikiProvider implements LoreProvider {
               throw new ProviderError({
                 code: 'RATE_LIMITED_COOLDOWN',
                 source: 'bwiki',
-                message: payload.error.info ?? `BWIKI API reported ${mwCode}.`,
+                message: `${payload.error.info ?? `BWIKI API reported ${mwCode}.`} ${BwikiProvider.NO_BACK_TRANSLATE_REMINDER}`,
                 retryable: true,
                 retryAfterSeconds: snap.retryAfterSeconds,
               });

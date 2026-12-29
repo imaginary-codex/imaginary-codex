@@ -545,7 +545,13 @@ export class LoreService {
         isDegraded && altHealthy
           ? ` Switch immediately to source="${altSource}"${altTitleHint} instead of retrying "${source}" during cooldown.`
           : '';
-      const enrichedMessage = `${err.message}${switchHint}`;
+      const noBackTranslateHint =
+        source === 'bwiki' &&
+        isDegraded &&
+        !err.message.toLowerCase().includes('do not back-translate')
+          ? ' If answering from English Fandom only, keep English wording/titles and do not back-translate into Chinese quotes.'
+          : '';
+      const enrichedMessage = `${err.message}${switchHint}${noBackTranslateHint}`;
 
       if (err.code === 'RATE_LIMITED_COOLDOWN' || err.code === 'WAF_BLOCKED') {
         skipped.push({
