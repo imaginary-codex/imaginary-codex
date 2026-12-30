@@ -346,6 +346,25 @@ function classifyBwikiSection(
     }
   }
 
+  // 8b. BWIKI playable character story section (`==角色故事==`, already guarded by negative checks above)
+  const isBwikiPlayableCharacterPage = ctx.categories.some((c) =>
+    /^(?:角色|五星角色|四星角色|可操控角色)$/.test(normalizeInlineText(c)),
+  );
+  if (
+    ctx.pageType === 'character_or_lore_overview' &&
+    isBwikiPlayableCharacterPage &&
+    signals.level === 2 &&
+    /^角色故事$/.test(heading) &&
+    (signals.hasDialogueBranches ||
+      /(?:角色详细|角色故事[1-5一二三四五])/.test(signals.rawText))
+  ) {
+    return {
+      provenance: 'ingame_text_transcribed',
+      reason: 'bwiki:canonical_lore_block',
+      downgraded: false,
+    };
+  }
+
   // 9. Default conservative fallback
   return {
     provenance: 'unclassified',

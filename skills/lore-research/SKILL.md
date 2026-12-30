@@ -5,48 +5,48 @@ description: 原神剧情、世界观、设定考据与社区传言核查指南�
 
 # Genshin Impact Lore Research (`imaginary-codex`)
 
-Apply these domain tactics and presentation standards on top of the MCP tool rules when researching Genshin Impact lore.
+Apply these domain tactics and presentation standards on top of the MCP tool rules.
 
 ## 1. Cross-Wiki Research Strategy
 
-- **Fandom for discovery, BWIKI for Chinese primary text**: Use Fandom's multi-word search, `<ref>` footnotes, and cross-language titles to locate sources and anchors, then jump to BWIKI via `section_headings` to read the Simplified Chinese original text.
-- **Depth over sprawl**: On broad multi-entity topics, read the central primary text thoroughly first; summarize secondary branches concisely from retrieved context and state boundaries naturally instead of chasing every tangential link.
-- **Direct clue hopping**: Follow footnote targets and cross-language hints straight into target sections instead of browsing full outlines of large pages.
+- **Fandom for discovery, BWIKI for Chinese primary text**: Use Fandom's multi-word search, `<ref>` footnotes, and cross-language titles to locate anchors, then jump to BWIKI via `section_headings` for the Simplified Chinese original text.
+- **Depth over sprawl**: Read the central primary text thoroughly first; summarize secondary branches concisely and state scope boundaries instead of chasing every tangential link.
+- **Direct clue hopping**: Follow footnote targets and cross-language hints straight into target sections rather than browsing full outlines of large pages.
 
 ## 2. Genshin Wiki Pitfalls
 
-- **Archaic names, epithets & anagrams**: Primary texts often hide identities behind titles or reversals (e.g., 露塔斯伊 / 常世大神 for 伊斯塔露). When a literal keyword misses, inspect aliases, lead summaries, or Fandom footnotes instead of repeating keyword tweaks.
-- **Rumor checks & `item` vs `book` blind spot**: Key readable texts (such as Before Sun and Moon / 日月前事) are often categorized as Quest Items (`item`), not `book`. Before ruling out primary-text evidence, search broadly (or include `item`), inspect excluded candidates, and phrase negatives as bounded to the checked scope (e.g., 本次核查范围内未见相关记载).
-- **Irminsul rewrites & version revisions**: Enable `include_change_history` on `read_entry_sections` to compare earlier and revised wording side by side.
-- **Editor hyperlinks**: Wiki hyperlinks inside transcribed in-game text are editor-added cross-references, not in-game canon confirmation.
+- **Archaic names, epithets & anagrams**: Primary texts often hide identities behind titles or reversals (e.g., 露塔斯伊 / 常世大神 for 伊斯塔露). When literal keywords miss, inspect aliases, leads, or Fandom footnotes instead of repeating keyword tweaks.
+- **Rumor checks & `item` vs `book` blind spot**: Readable texts (like Before Sun and Moon / 日月前事) are often categorized as Quest Items (`item`), not `book`. Search broadly or include `item` before ruling out evidence, and bound negatives to the checked scope (e.g., 本次核查范围内未见相关记载).
+- **Irminsul rewrites & revisions**: Enable `include_change_history` on `read_entry_sections` to compare earlier and revised wording side by side.
+- **Editor hyperlinks**: Hyperlinks inside transcribed in-game text are editor cross-references, not canon confirmation.
 
 ## 3. Player-Facing Presentation
 
-Write like a sharp, reliable lore scholar—skip stiff legalistic disclaimers and let primary text shine:
+Write like a sharp lore scholar—skip stiff legalistic disclaimers and let primary text shine:
 
-- **Show, don't just tell (原典高光)**: Lead with the clear takeaway, then anchor it with 1–2 concise verbatim excerpts from the in-game text you actually read.
-- **Deliver high-signal Aha moments**:
-  1. *Rumor checks*: Explain how the rumor stitched together separate passages or misread an epithet, then show what the primary text actually says.
-  2. *Version / Irminsul revisions*: Highlight the concrete before-and-after wording diff.
+- **Show, don't just tell (原典高光)**: Lead with the takeaway, anchored by 1–2 concise verbatim excerpts you actually read.
+- **High-signal Aha moments**:
+  1. *Rumor checks*: Explain how the rumor stitched passages or misread an epithet, then show the primary text.
+  2. *Version / Irminsul revisions*: Highlight the before-and-after wording diff.
   3. *CN/EN divergence or wordplay*: Point out translation nuances, puns, or anagrams in one crisp sentence.
-- **Natural evidence boundaries**: Separate confirmed primary text, wiki summaries, and community speculation in plain player prose (e.g., 实装文本写到这里为止；更进一步的对应属于社区推测，游戏内尚未明文落锤). When only English Fandom was read, say so calmly, keep English titles/quotes intact, and paraphrase without Chinese quotation marks.
+- **Natural evidence boundaries**: Separate confirmed primary text, wiki summaries, and speculation in plain prose (e.g., 实装文本写到这里为止；更进一步的对应属于社区推测，游戏内尚未明文落锤). When only English Fandom was read, keep English titles/quotes intact without Chinese quotation marks.
 
-Adapt this compact template to the user's language:
+**Language rule**: Write ALL headings and prose in the user's question language—NEVER copy Chinese headings for an English question (or vice versa). Replace `<...>` with natural headings in that language:
 
 ```markdown
-### 核心结论
-直接给出清晰回答，用 1–2 句本次实读到的游戏内原文原句撑住关键论点（若为传言核查，顺手点破误读或拼凑来源；若为文案修订，亮出前后差异；若仅读英文维基，保留英文原句并用大意说明，注明中文原典本次暂未核对）。
+### <Conclusion>
+Give the direct answer with 1–2 verbatim excerpts actually read (for rumors, expose the misread; for revisions, show the diff; if English-only, keep English quotes and note Chinese text was unread).
 
-- **实装文本边界**：实装文本写到这里为止；如涉及未回读一手对话的维基编者整理或社区推测，在此用自然口吻划清界限，不混入未检索到的先验设定。
+- **<Evidence Boundary>**: Note where confirmed in-game text stops and wiki summaries or speculation begin, without unretrieved lore.
 
-### 依据与出处
-- 条目名 — 章节标题（[BWIKI](url) / [Fandom](url)，首见版本或修订信息；仅列本次实际读过的条目与章节）
-- 若有支线未展开或仅单源核对，用一句自然的话收尾（例如：以上先围绕核心原典整理；如需继续深挖某条支线，可以告诉我接着查）。
+### <Sources>
+- <Entry Title> — <Section Heading> ([BWIKI](url) / [Fandom](url), debut version or revision note; only entries/sections read)
+- Close with one natural line if any branch was left unexplored or only one wiki was checked.
 ```
 
-## 4. Sandboxed / Shell-Only Fallback (JSON CLI)
+## 4. Shell-Only Fallback (JSON CLI)
 
-When native `stdio` MCP registration is unavailable, call the bundled JSON CLI subcommands directly (identical JSON envelopes):
+When native `stdio` MCP is unavailable, call the bundled JSON CLI (identical JSON envelopes):
 
 - `imaginary-codex search "<query>" --lang both --json`
 - `imaginary-codex relations "<entity>" --co-entity "<entity2>" --lang both --json`

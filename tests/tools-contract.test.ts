@@ -1610,6 +1610,19 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
     expect(TOOL_DESCRIPTIONS.read_entry_sections).toContain(
       'no raw enums, section_ids, HTTP codes',
     );
+    expect(TOOL_DESCRIPTIONS.read_entry_sections).toContain(
+      'never search snippets',
+    );
+    expect(TOOL_DESCRIPTIONS.read_entry_sections).toContain(
+      'supports "|" OR terms',
+    );
+    const readSchemaRaw = JSON.parse(
+      fs.readFileSync(
+        path.join(SCHEMAS_V1_DIR, 'read-entry-sections.input.schema.json'),
+        'utf8',
+      ),
+    ) as { properties: { keyword: { description: string } } };
+    expect(readSchemaRaw.properties.keyword.description).toContain('Supports "|"');
     for (const key of ['get_entry_outline', 'find_lore_relations'] as const) {
       expect(TOOL_DESCRIPTIONS[key]).not.toContain('hard cap 7');
       expect(TOOL_DESCRIPTIONS[key]).not.toContain('<=2 parallel calls');
@@ -1620,7 +1633,11 @@ describe('Phase 2C: End-to-end tools contract, caching, cursor pagination, MCP s
       path.resolve(__dirname, '../skills/lore-research/SKILL.md'),
       'utf8',
     );
-    expect(skillRaw.length).toBeLessThanOrEqual(4500);
+    expect(skillRaw.length).toBeLessThanOrEqual(4100);
+    expect(skillRaw).not.toContain('### 核心结论');
+    expect(skillRaw).not.toContain('### 依据与出处');
+    expect(skillRaw).toContain('### <Conclusion>');
+    expect(skillRaw).toContain('### <Sources>');
     // Bilingual natural-language trigger frontmatter without internal engineering jargon
     const frontmatter = skillRaw.split('---')[1] ?? '';
     expect(frontmatter).toContain('原神剧情');

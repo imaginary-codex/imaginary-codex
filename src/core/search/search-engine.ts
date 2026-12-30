@@ -1054,6 +1054,7 @@ export class LoreSearchEngine {
 
     const parsedPagesByKey = new Map<string, ParsedPage>();
     const attemptedFandomParses = new Set<string>();
+    const notFoundBwikiUrls = new Set<string>();
     let bwikiDirectPage: ParsedPage | null = null;
     let bwikiCandidates: ProviderSearchCandidate[] = [];
     let fandomCandidates: ProviderSearchCandidate[] = [];
@@ -1102,6 +1103,10 @@ export class LoreSearchEngine {
       if (!isAllowedBwikiPageUrl(candidateTitle)) {
         return null;
       }
+      const canonicalUrl = safeBuildBwikiUrl(candidateTitle);
+      if (!canonicalUrl || notFoundBwikiUrls.has(canonicalUrl)) {
+        return null;
+      }
       const pageSnap = this.circuitBreaker.getSnapshot('bwiki_page');
       if (pageSnap.state === 'OPEN') {
         const apiReady = this.circuitBreaker.getSnapshot('bwiki_api').state !== 'OPEN';
@@ -1131,6 +1136,9 @@ export class LoreSearchEngine {
           return parsed;
         }
       } catch (err) {
+        if (err instanceof ProviderError && err.code === 'NOT_FOUND') {
+          notFoundBwikiUrls.add(canonicalUrl);
+        }
         handleBwikiPageError(err);
       }
       return null;
@@ -2238,6 +2246,43 @@ export class LoreSearchEngine {
         code: 'NO_SEARCH_MATCH',
         message: noMatchMessage,
       });
+    }
+
+    // Clear confirmed-404 `bwiki_url` across `bilingual_anchor`, `results[].cross_lang_titles`,
+    // and `top_entry_preview.cross_lang_titles` (shallow-cloning to avoid mutating cached pages).
+    if (notFoundBwikiUrls.size > 0) {
+      if (
+        bilingualAnchor?.bwiki_url &&
+        notFoundBwikiUrls.has(bilingualAnchor.bwiki_url)
+      ) {
+        bilingualAnchor = {
+          ...bilingualAnchor,
+          bwiki_url: null,
+        };
+      }
+      for (const item of mergedResults) {
+        if (
+          item.cross_lang_titles?.bwiki_url &&
+          notFoundBwikiUrls.has(item.cross_lang_titles.bwiki_url)
+        ) {
+          item.cross_lang_titles = {
+            ...item.cross_lang_titles,
+            bwiki_url: null,
+          };
+        }
+      }
+      if (
+        topEntryPreview?.cross_lang_titles?.bwiki_url &&
+        notFoundBwikiUrls.has(topEntryPreview.cross_lang_titles.bwiki_url)
+      ) {
+        topEntryPreview = {
+          ...topEntryPreview,
+          cross_lang_titles: {
+            ...topEntryPreview.cross_lang_titles,
+            bwiki_url: null,
+          },
+        };
+      }
     }
 
     const hasBwikiHit = mergedResults.some((r) => r.source_site === 'bwiki');

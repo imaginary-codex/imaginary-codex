@@ -1529,4 +1529,186 @@ describe('v0.2 Phase 3: find_lore_relations (IMP-04 + U6, zero aliases.yaml reli
     expect(singleNoMatchMsg).toContain('"Before Sun and Moon" [item]');
     expect(singleNoMatchMsg).toContain('include "item"');
   });
+
+  it('v1.0 S3-1 WP-2: caches confirmed 404s in LoreService across concurrent search/relations/outline, clears dead bwiki_url, and never caches 567/timeout outages', async () => {
+    const cacheDir = await makeTempDir();
+    const clock = new VirtualClock(1_700_000_000_000);
+    let bwikiDeadCdnRequests = 0;
+    let bwikiTransientRequests = 0;
+    let return567ForTransient = true;
+
+    const xiuhcoatlHtml = buildFandomPageWithOtherLanguages('Xiuhcoatl', '修库特尔');
+
+    const transport = new RecordingMockTransport((req) => {
+      const parsed = new URL(req.url);
+      if (parsed.hostname === 'genshin-impact.fandom.com') {
+        const list = parsed.searchParams.get('list');
+        const action = parsed.searchParams.get('action');
+        if (list === 'search') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              query: {
+                search: [
+                  { title: 'Xiuhcoatl', snippet: 'Pyro Sovereign of Natlan.' },
+                ],
+              },
+            }),
+          };
+        }
+        if (action === 'parse') {
+          const pageParam = parsed.searchParams.get('page');
+          if (pageParam === 'Before sun and moon') {
+            return {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                error: { code: 'missingtitle', info: 'Page not found.' },
+              }),
+            };
+          }
+          if (pageParam === 'Before Sun and Moon') {
+            return {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                parse: {
+                  title: 'Before Sun and Moon',
+                  revid: 9921,
+                  categories: [{ category: 'Quest Items' }],
+                  text: '<div class="mw-parser-output"><p>A readable chronicle of Enkanomiya.</p></div>',
+                },
+              }),
+            };
+          }
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              parse: {
+                title: 'Xiuhcoatl',
+                revid: 9920,
+                categories: [{ category: 'Lore' }],
+                text: xiuhcoatlHtml,
+              },
+            }),
+          };
+        }
+        if (list === 'backlinks') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ query: { backlinks: [] } }),
+          };
+        }
+      }
+
+      if (parsed.hostname === 'wiki.biligame.com') {
+        if (parsed.pathname === '/ys/api.php') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              query: {
+                search: [
+                  { title: '纳塔龙众', snippet: '提及火龙王修库特尔。' },
+                ],
+              },
+            }),
+          };
+        }
+        const decodedPath = decodeURIComponent(parsed.pathname);
+        if (decodedPath === '/ys/修库特尔') {
+          bwikiDeadCdnRequests += 1;
+          return { status: 404, headers: {}, body: 'Not found' };
+        }
+        if (decodedPath === '/ys/瞬态故障页') {
+          bwikiTransientRequests += 1;
+          if (return567ForTransient) {
+            return { status: 567, headers: {}, body: 'rate limited' };
+          }
+          return {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+            body: `<script>RLCONF={"wgTitle":"瞬态故障页","wgCategories":["道具"],"wgRevisionId":10};</script><div class="mw-parser-output"><p>恢复后可正常读取。</p></div>`,
+          };
+        }
+      }
+
+      return { status: 404, headers: {}, body: 'Not found' };
+    });
+
+    const service = new LoreService({
+      config: loadRuntimeConfig({
+        IMAGINARY_CODEX_CACHE_DIR: cacheDir,
+        IMAGINARY_CODEX_SOURCES: 'both',
+      }),
+      transport,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      clock,
+    });
+
+    // 1. Concurrent search_lore + find_lore_relations on non-standalone BWIKI title `修库特尔`
+    const [searchRes, relRes] = await Promise.all([
+      service.searchLore({ query: '修库特尔', lang: 'both', include_top_outline: false }),
+      service.findLoreRelations({ entity: '修库特尔', lang: 'both' }),
+    ]);
+    expect(searchRes.data?.bilingual_anchor?.zh).toBe('修库特尔');
+    expect(searchRes.data?.bilingual_anchor?.bwiki_url).toBeNull();
+    expect(validateRelations(relRes)).toBe(true);
+    expect(relRes.data?.bilingual_anchor?.zh).toBe('修库特尔');
+    expect(relRes.data?.bilingual_anchor?.bwiki_url).toBeNull();
+    expect(bwikiDeadCdnRequests).toBe(1);
+
+    // 2. Subsequent get_entry_outline hits 0ms in-memory 404 negative cache (still 1 upstream request!)
+    const outlineRes = await service.getEntryOutline({
+      title: '  修库特尔  ',
+      source: 'bwiki',
+    });
+    expect(outlineRes.error?.code).toBe('NOT_FOUND');
+    expect(bwikiDeadCdnRequests).toBe(1);
+
+    // 3. After 5-minute TTL expires, a fresh request probes upstream again
+    clock.advance(5 * 60 * 1000 + 1);
+    const expiredRes = await service.getEntryOutline({
+      title: '修库特尔',
+      source: 'bwiki',
+    });
+    expect(expiredRes.error?.code).toBe('NOT_FOUND');
+    expect(bwikiDeadCdnRequests).toBe(2);
+
+    // 4. WAF_BLOCKED (HTTP 567) MUST NOT be written into notFoundPageCache
+    const failed567 = await service.getEntryOutline({
+      title: '瞬态故障页',
+      source: 'bwiki',
+    });
+    expect(failed567.error?.code).toBe('WAF_BLOCKED');
+    expect(bwikiTransientRequests).toBe(1);
+
+    // Advance past 30s CDN cooldown; page recovers cleanly without being poisoned as 404
+    return567ForTransient = false;
+    clock.advance(31_000);
+    const recovered = await service.getEntryOutline({
+      title: '瞬态故障页',
+      source: 'bwiki',
+    });
+    expect(recovered.error).toBeNull();
+    expect(recovered.data?.title).toBe('瞬态故障页');
+    expect(bwikiTransientRequests).toBe(2);
+
+    // 5. R2 P0 regression: case-sensitive Fandom 404 (`Before sun and moon`) MUST NOT poison valid `Before Sun and Moon`
+    const wrongCase404 = await service.getEntryOutline({
+      title: 'Before sun and moon',
+      source: 'fandom',
+    });
+    expect(wrongCase404.error?.code).toBe('NOT_FOUND');
+
+    const rightCaseOk = await service.getEntryOutline({
+      title: 'Before Sun and Moon',
+      source: 'fandom',
+    });
+    expect(rightCaseOk.error).toBeNull();
+    expect(rightCaseOk.data?.title).toBe('Before Sun and Moon');
+  });
 });

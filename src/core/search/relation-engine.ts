@@ -1279,6 +1279,17 @@ export class LoreRelationEngine {
 
             if (knownStandalonePage === false) {
               // Confirmed non-standalone page (e.g. `密合之约印` or typo `密合之约因`):
+              // clear dead `bilingual_anchor.bwiki_url` if it points to this confirmed 404 title
+              // (without clearing a valid parent page URL when `section_hint` points elsewhere).
+              if (
+                bilingualAnchor?.bwiki_url &&
+                bilingualAnchor.bwiki_url === safeBuildBwikiUrl(bwikiEntityQuery)
+              ) {
+                bilingualAnchor = {
+                  ...bilingualAnchor,
+                  bwiki_url: null,
+                };
+              }
               // skip wasted `list=backlinks` and go directly to `list=search` + safe `prefix_trim`.
               addStrategy('bwiki_search_fallback_no_exact_page');
               let searchHits = await callBwikiSearch(bwikiEntityQuery, 20);

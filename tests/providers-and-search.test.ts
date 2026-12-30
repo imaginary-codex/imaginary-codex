@@ -2339,4 +2339,99 @@ describe('Phase 2B: LoreSearchEngine 5-tier priority pipeline & cross-language a
     expect(res.data?.results.some((r) => r.source_site === 'bwiki' && r.title === '水仙十字结社')).toBe(true);
     expect(validateSearchOutput(res)).toBe(true);
   });
+
+  it('v1.0 S3-1 WP-2: deduplicates BWIKI 404 probes within search_lore and clears dead bilingual_anchor.bwiki_url', async () => {
+    const clock = new VirtualClock(1_200_000);
+    const circuit = new SessionCircuitBreaker({ clock });
+    const bwikiCdnHits: string[] = [];
+
+    const xiuhcoatlFandomHtml = `<div class="mw-parser-output">
+      <p>Xiuhcoatl was the Pyro Sovereign of Natlan.</p>
+      <h2><span class="mw-headline" id="Other_Languages">Other Languages</span></h2>
+      <table class="wikitable"><tr><th>Language</th><th>Official Name</th></tr>
+      <tr><td>Chinese (Simplified)</td><td>修库特尔</td></tr></table>
+    </div>`;
+
+    const transport = new MockTransport((req) => {
+      const parsed = new URL(req.url);
+      if (parsed.hostname === 'genshin-impact.fandom.com') {
+        if (parsed.searchParams.get('list') === 'search') {
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: 'Xiuhcoatl',
+                  snippet: 'Xiuhcoatl was the Pyro Sovereign.',
+                },
+              ],
+            },
+          });
+        }
+        if (parsed.searchParams.get('action') === 'parse') {
+          return jsonResponse({
+            parse: {
+              title: 'Xiuhcoatl',
+              revid: 9910,
+              categories: [{ category: 'Lore' }],
+              text: xiuhcoatlFandomHtml,
+            },
+          });
+        }
+      }
+      if (parsed.hostname === 'wiki.biligame.com') {
+        if (parsed.pathname === '/ys/api.php') {
+          return jsonResponse({
+            query: {
+              search: [
+                {
+                  title: '纳塔龙众',
+                  snippet: '提及火龙王修库特尔的典籍记录。',
+                },
+              ],
+            },
+          });
+        }
+        bwikiCdnHits.push(decodeURIComponent(parsed.pathname));
+        return htmlResponse('Not found', 404);
+      }
+      return htmlResponse('Not found', 404);
+    });
+
+    const http = new CompliantHttpClient({ transport });
+    const engine = new LoreSearchEngine({
+      bwikiProvider: new BwikiProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      fandomProvider: new FandomProvider({ httpClient: http, circuitBreaker: circuit, clock }),
+      circuitBreaker: circuit,
+      aliasRegistry: AliasRegistry.fromEntries([]),
+      configuredSources: 'both',
+      clock,
+    });
+
+    const res = await engine.search({
+      query: '修库特尔',
+      lang: 'both',
+      include_top_outline: true,
+    });
+    expect(validateSearchOutput(res)).toBe(true);
+    // Tier 2 probed `/ys/修库特尔` (404); Tier 3 MUST NOT probe it a second time
+    expect(bwikiCdnHits).toEqual(['/ys/修库特尔']);
+    // `zh` official name is preserved, while dead `bwiki_url` is cleared to null across anchor and Fandom results
+    expect(res.data?.bilingual_anchor?.zh).toBe('修库特尔');
+    expect(res.data?.bilingual_anchor?.en).toBe('Xiuhcoatl');
+    expect(res.data?.bilingual_anchor?.bwiki_url).toBeNull();
+    expect(res.data?.bilingual_anchor?.fandom_url).toContain('Xiuhcoatl');
+    const fandomItem = res.data?.results.find((r) => r.source_site === 'fandom');
+    expect(fandomItem?.cross_lang_titles?.zh).toBe('修库特尔');
+    expect(fandomItem?.cross_lang_titles?.bwiki_url).toBeNull();
+
+    // English query where Fandom is rank #1 (`top_entry_preview`): dead `bwiki_url` is also cleared on preview
+    const enRes = await engine.search({
+      query: 'Xiuhcoatl',
+      lang: 'both',
+      include_top_outline: true,
+    });
+    expect(validateSearchOutput(enRes)).toBe(true);
+    expect(enRes.data?.bilingual_anchor?.bwiki_url).toBeNull();
+    expect(enRes.data?.top_entry_preview?.cross_lang_titles?.bwiki_url).toBeNull();
+  });
 });

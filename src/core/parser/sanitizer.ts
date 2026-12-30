@@ -175,18 +175,65 @@ export function sanitizeContentDom(
   // Step 2: Remove universal noise, active tags, hidden attributes, and audio placeholders
   root.find(UNIVERSAL_NOISE_SELECTORS).remove();
 
+  // Collect visible `.mw-customtoggle-<slug>` tokens on BWIKI so only collapsible
+  // panels paired with a real visible toggle (never orphan invisible divs) are preserved.
+  const visibleCustomToggleSlugs = new Set<string>();
+  if (sourceSite === 'bwiki') {
+    root.find('[class*="mw-customtoggle-"]').each((_idx, el) => {
+      const $el = $(el);
+      const style = $el.attr('style') ?? '';
+      if (
+        HIDDEN_STYLE_REGEX.test(style) ||
+        $el.closest('.navbox, .bwiki-navbox, .bottom-nav').length > 0
+      ) {
+        return;
+      }
+      const tokens = ($el.attr('class') ?? '').toLowerCase().split(/\s+/);
+      for (const token of tokens) {
+        if (token.startsWith('mw-customtoggle-')) {
+          const slug = token.slice('mw-customtoggle-'.length);
+          if (slug.length > 0) {
+            visibleCustomToggleSlugs.add(slug);
+          }
+        }
+      }
+    });
+  }
+
   // Remove inline-hidden elements (`display:none`, `visibility:hidden`, etc.)
   root.find('[style]').each((_idx, el) => {
     const $el = $(el);
     const style = $el.attr('style') ?? '';
     if (HIDDEN_STYLE_REGEX.test(style)) {
-      // Preserve intentional in-body dialogue fold panels and tabbed artifact/lore containers
-      // (strictly excluding navigation boxes so hidden prompt-injection spans stay stripped).
+      // Preserve intentional in-body dialogue fold panels, tabbed artifact/lore containers,
+      // and BWIKI character story custom-collapsible table cells (strictly excluding
+      // navigation boxes, orphan invisible blocks, and inline spans so hidden prompt-injection nodes stay stripped).
       const cls = ($el.attr('class') ?? '').toLowerCase();
+      const classTokens = cls.split(/\s+/).filter(Boolean);
+      const elId = ($el.attr('id') ?? '').toLowerCase();
+      const customSlug = elId.startsWith('mw-customcollapsible-')
+        ? elId.slice('mw-customcollapsible-'.length)
+        : '';
+      const hasNonDisplayHiding =
+        /(?:^|;)\s*(?:visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?|font-size\s*:\s*0(?:px|em|rem|%)?)(?:\s*!important)?(?:\s*;|$)/i.test(
+          style,
+        );
+      const isCustomCollapsibleLorePanel =
+        sourceSite === 'bwiki' &&
+        !hasNonDisplayHiding &&
+        isTagNode(el) &&
+        (el.tagName.toLowerCase() === 'td' || el.tagName.toLowerCase() === 'div') &&
+        customSlug.length > 0 &&
+        visibleCustomToggleSlugs.has(customSlug) &&
+        classTokens.includes('mw-collapsible') &&
+        classTokens.includes('mw-collapsed') &&
+        !cls.includes('navbox') &&
+        $el.closest('.navbox, .bwiki-navbox, .bottom-nav').length === 0;
       if (
         cls.includes('mw-collapsible-content') ||
         cls.includes('bwiki-fold-content') ||
         cls.includes('ys-collapse-content') ||
+        isCustomCollapsibleLorePanel ||
         (cls.includes('resp-tab-content') &&
           $el.closest('.resp-tabs-container').length > 0 &&
           $el.closest('.navbox, .bwiki-navbox').length === 0)

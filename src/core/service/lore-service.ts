@@ -111,6 +111,9 @@ export interface LoreServiceOptions {
 const BWIKI_STALENESS_NOTE =
   'BWIKI CDN and local cache may lag up to ~48h behind the latest wiki edits.';
 
+const NOT_FOUND_CACHE_TTL_MS = 5 * 60 * 1000;
+const NOT_FOUND_CACHE_MAX_ENTRIES = 200;
+
 /**
  * High-level orchestration service powering all v0.1 MCP tools and CLI subcommands.
  * Integrates dual-track providers, pure-file JSON TTL caching, conservative parsing,
@@ -139,6 +142,7 @@ export class LoreService {
     string,
     Promise<FindLoreRelationsOutput>
   >();
+  private readonly notFoundPageCache = new Map<string, number>();
   private memoryFallbackWarned = false;
 
   constructor(options: LoreServiceOptions = {}) {
@@ -294,6 +298,19 @@ export class LoreService {
 
   private buildPageCacheKey(source: SourceSite, title: string): string {
     return `${source}:${normalizeLookupKey(title)}`;
+  }
+
+  private recordNotFoundPage(key: string): void {
+    const expiresAt = this.clock.now() + NOT_FOUND_CACHE_TTL_MS;
+    if (this.notFoundPageCache.has(key)) {
+      this.notFoundPageCache.delete(key);
+    } else if (this.notFoundPageCache.size >= NOT_FOUND_CACHE_MAX_ENTRIES) {
+      const oldestKey = this.notFoundPageCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.notFoundPageCache.delete(oldestKey);
+      }
+    }
+    this.notFoundPageCache.set(key, expiresAt);
   }
 
   /**
@@ -465,6 +482,24 @@ export class LoreService {
       };
     }
 
+    // Short-TTL in-memory negative cache for confirmed HTTP 404 pages
+    // Keyed by exact normalized MediaWiki title (`cleanTitle`) rather than lossy `normalizeLookupKey`
+    // so case/quote/middle-dot typos (e.g. `Before sun and moon`, `《白夜国馆藏》`) never poison valid pages.
+    const notFoundKey = `${source}:${cleanTitle}`;
+    const notFoundExpiresAt = this.notFoundPageCache.get(notFoundKey);
+    if (notFoundExpiresAt !== undefined) {
+      if (this.clock.now() < notFoundExpiresAt) {
+        throw new ProviderError({
+          code: 'NOT_FOUND',
+          source,
+          message: `${source === 'bwiki' ? 'BWIKI' : 'Fandom'} page "${cleanTitle}" not found.`,
+          retryable: false,
+          status: 404,
+        });
+      }
+      this.notFoundPageCache.delete(notFoundKey);
+    }
+
     // Deduplicate concurrent identical upstream page fetches (IMP-05)
     const inFlight = this.inFlightPages.get(primaryKey);
     if (inFlight) {
@@ -474,7 +509,16 @@ export class LoreService {
     const fetchPromise = (async () => {
       const provider =
         source === 'bwiki' ? this.bwikiProvider : this.fandomProvider;
-      const raw = await provider.fetchPage(cleanTitle);
+      let raw;
+      try {
+        raw = await provider.fetchPage(cleanTitle);
+      } catch (err) {
+        // Strictly cache confirmed NOT_FOUND only — never poison cache with rate-limit/timeout/parse outages
+        if (err instanceof ProviderError && err.code === 'NOT_FOUND') {
+          this.recordNotFoundPage(notFoundKey);
+        }
+        throw err;
+      }
       const parsed = this.enrichBwikiCrossLang(parseWikiPage(raw), cleanTitle);
 
       await this.cache.set(
@@ -1114,6 +1158,7 @@ export class LoreService {
   }
 
   public clearCache(): Promise<FileCacheClearResult> {
+    this.notFoundPageCache.clear();
     return this.cache.clear();
   }
 }

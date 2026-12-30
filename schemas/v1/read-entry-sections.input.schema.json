@@ -42,7 +42,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 100,
-      "description": "Optional keyword for windowed search inside long sections (such as quest dialogue trees) without loading the entire section."
+      "description": "Optional keyword for windowed search inside long sections (such as quest dialogue trees) without loading the entire section. Supports \"|\" for OR terms (e.g., \"Morax|Zhongli\")."
     },
     "cursor": {
       "type": "string",
