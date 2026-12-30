@@ -26,8 +26,8 @@ const PAIRED_BOOK_QUOTES_REGEX =
 const EDGE_QUOTES_REGEX = /^[《「『【"']+|["'】』」》]+$/g;
 
 /**
- * Strips paired Chinese/ASCII book quotes (`《日月前事》隐喻` -> `日月前事 隐喻`,
- * `《日月前事》` -> `日月前事`) without leaving dangling closing brackets mid-string.
+ * Strips paired CJK/ASCII book quotes (e.g. quoted title + trailing term -> unquoted title + term,
+ * or standalone quoted title -> unquoted title) without leaving dangling closing brackets mid-string.
  */
 function stripBookQuotesCleanly(raw: string): string {
   const replaced = raw.replace(

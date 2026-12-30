@@ -263,7 +263,7 @@ export class LoreService {
       this.aliasRegistry.lookup(page.canonical_title) ??
       this.aliasRegistry.lookup(requestedTitle);
     // Do not stamp a sub-topic alias (`section_hint`) as the page-level cross-lang title
-    // of a broader parent container page (e.g. `蒙德·地理` != `Sal Vindagnyr`).
+    // of a broader parent container page (e.g. Mondstadt Geography != `Sal Vindagnyr`).
     if (!matched?.canonical_en || matched.section_hint) {
       return page;
     }

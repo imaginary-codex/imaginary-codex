@@ -161,7 +161,7 @@ export function parseWikiPage(rawPage: ProviderRawPage): ParsedPage {
   }
 
   // Promote BWIKI artifact 5-piece `.main-line-wrap.relic` tabbed stories into canonical
-  // `<h2>圣遗物故事</h2>` + `<h3>部位·件名</h3>` sections so all 5 pieces are deterministically
+  // `<h2>圣遗物故事</h2>` + `<h3>` slot/piece sections so all 5 pieces are deterministically
   // readable and classified as `ingame_text_transcribed`.
   if (
     rawPage.source_site === 'bwiki' &&

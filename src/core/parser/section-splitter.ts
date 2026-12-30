@@ -128,7 +128,7 @@ function extractHeadingInfo(
 
 /**
  * Formats an individual DOM node into clean structured text / dialogue markdown
- * blocks while preserving dialogue trees (`<dl>` nesting) and BWIKI `{{折叠}}` branches.
+ * blocks while preserving dialogue trees (`<dl>` nesting) and BWIKI collapsible branches.
  */
 function formatNodeToBlocks(
   $: CheerioAPI,

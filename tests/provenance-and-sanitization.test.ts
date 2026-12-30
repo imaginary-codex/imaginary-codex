@@ -295,7 +295,7 @@ describe('Phase 2A: DOM sanitization, unified H2/H3 parsing, citations & conserv
     expect(questPlot?.content).toContain('最后一任司钟人把钥匙留在了雾钟回廊');
     expect(questPlot?.content).not.toContain('任务底部导航');
 
-    // Nested H3 under 任务剧情 with <pre> + 编者按 MUST be conservatively downgraded!
+    // Nested H3 under quest dialogue with <pre> + editor's note MUST be conservatively downgraded!
     const mixedSub = bwikiQuest.sections.find(
       (s) => s.heading === '编者附注混写子节',
     );
@@ -729,7 +729,7 @@ describe('Phase 2A: DOM sanitization, unified H2/H3 parsing, citations & conserv
     expect(
       bwikiChar.sections.find((s) => s.heading === '琐闻')?.provenance,
     ).toBe('wiki_notes_trivia');
-    // Mixed <pre> + 编者按 still triggers conservative downgrade and NEVER becomes L1
+    // Mixed <pre> + editor's note still triggers conservative downgrade and NEVER becomes L1
     const mixedTrivia = bwikiChar.sections.find((s) => s.heading === '考据');
     expect(mixedTrivia?.provenance).toBe('wiki_editorial');
     expect(mixedTrivia?.downgraded).toBe(true);

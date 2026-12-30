@@ -97,7 +97,7 @@ export function extractBwikiLastModified($: CheerioAPI): string | null {
     return null;
   }
 
-  // Pattern: 2026年11月15日 (星期日) 14:30 or 2026年11月15日 14:30:22
+  // Pattern: Chinese date format YYYY-MM-DD (weekday) HH:MM or YYYY-MM-DD HH:MM:SS
   const cnMatch = raw.match(
     /(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s*[（(][^）)]*[）)])?\s*(\d{1,2}):(\d{2})(?::(\d{2}))?/,
   );

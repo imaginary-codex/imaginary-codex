@@ -81,7 +81,7 @@ const PRIMARY_CARRIER_TYPES = new Set<EntryType>([
 
 /**
  * BWIKI index / navigation / gameplay directory pages that inflate relation noise.
- * IMPORTANT REDLINE: Legal officially-revealed `未实装` summary pages MUST NEVER be filtered.
+ * IMPORTANT REDLINE: Legitimate officially-revealed unreleased-character summary pages MUST NEVER be filtered.
  */
 const BWIKI_INDEX_NOISE_PATTERNS: Array<{
   pattern: RegExp;

@@ -245,7 +245,7 @@ function classifyBwikiSection(
   const hasMixedDowngradeSignal =
     signals.hasPreBlock || signals.hasEditorialAnnotationMarkers;
 
-  // 1. Forced editorial guard for 北陆图书馆 overview pages & 合法 未实装 summary list pages
+  // 1. Forced editorial guard for Beilu Library overview pages & legitimate unreleased summary list pages
   if (ctx.hasBeiluBreadcrumb || ctx.isUnreleasedSummaryPage) {
     return {
       provenance: 'wiki_editorial',
@@ -296,7 +296,7 @@ function classifyBwikiSection(
     };
   }
 
-  // 6. Quest dialogue sections (`{{任务}}` page -> `==任务剧情==`)
+  // 6. Quest dialogue sections (quest pages -> quest plot/dialogue headings)
   if (
     ctx.pageType === 'quest' &&
     (BWIKI_QUEST_DIALOGUE_HEADINGS.test(heading) ||
@@ -310,7 +310,7 @@ function classifyBwikiSection(
     };
   }
 
-  // 7. Book volumes (`{{书籍}}` H2/H3 volume sections)
+  // 7. Book volumes (book pages -> H2/H3 volume sections)
   if (ctx.pageType === 'book') {
     const isExcluded =
       BWIKI_BOOK_NON_LORE_HEADINGS.test(heading) ||

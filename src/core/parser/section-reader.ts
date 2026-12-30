@@ -117,7 +117,7 @@ export function normalizeSectionLookupKey(raw: string): string {
 }
 
 /**
- * Resolves a human heading or HTML anchor fragment (e.g. `沙尔·芬德尼尔`, `Volume_1`, `#日月前事`)
+ * Resolves a human heading or HTML anchor fragment (e.g. `Sal_Vindagnyr`, `Volume_1`, `#Before_Sun_and_Moon`)
  * to a parsed `section_id` on the given page, or `null` if no section matches.
  */
 export function resolveSectionIdByHeading(

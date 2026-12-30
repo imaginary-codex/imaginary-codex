@@ -89,7 +89,7 @@ const MULTIWORD_STOPWORDS = new Set<string>([
 
 /**
  * Analytical / conceptual suffixes that MUST NOT be blindly chopped by `prefix_trim`
- * (prevents `派蒙身份` -> `派蒙身` mutilation).
+ * (prevents mutilating a 2-char concept suffix into a broken 1-char fragment).
  */
 const CONCEPT_SUFFIX_LIST = [
   '身份',

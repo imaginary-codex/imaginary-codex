@@ -161,8 +161,8 @@ export function resolveContentRoot($: CheerioAPI): Cheerio<AnyCheerioNode> {
  * 2. Remove hidden DOM (`display:none`, `visibility:hidden`, `aria-hidden="true"`)
  *    and active/embedded tags (`<script>`, `<style>`, `<noscript>`, `<input>`, `<iframe>`).
  * 3. Strip site-specific noise templates, `.audio-button`, navboxes, BWIKI
- *    北陆图书馆 top nav bar & anti-leak notice banners — while preserving in-body
- *    `{{折叠}}` / `.dialogue` branches and legitimate `未实装` content.
+ *    Beilu Library top nav bar & anti-leak notice banners — while preserving in-body
+ *    collapsible / `.dialogue` branches and legitimate unreleased-character summary content.
  */
 export function sanitizeContentDom(
   $: CheerioAPI,
@@ -281,8 +281,8 @@ export function sanitizeContentDom(
       }
     });
 
-    // Remove unlabeled BWIKI top notice banners ("禁内鬼" / "北陆图书馆" / "阅 编 刷 历" top toolbar)
-    // without touching actual article sections or `未实装` character lists.
+    // Remove unlabeled BWIKI top notice banners (anti-leak notice / Beilu Library nav / view-edit-purge-history toolbar)
+    // without touching actual article sections or unreleased-character lists.
     root.children('div, table, aside').each((_idx, el) => {
       if (isDialogueFoldContainer($, el)) {
         return;
@@ -316,7 +316,7 @@ export function sanitizeContentDom(
       }
     });
 
-    // Remove bottom navigation collapsibles while preserving in-body dialogue `{{折叠}}`
+    // Remove bottom navigation collapsibles while preserving in-body dialogue collapsibles
     root.find('.mw-collapsible, .bwiki-collapse').each((_idx, el) => {
       const $el = $(el);
       const cls = ($el.attr('class') ?? '').toLowerCase();
