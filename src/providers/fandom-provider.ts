@@ -3,6 +3,7 @@ import {
   systemClock,
 } from '../core/http/clock.js';
 import {
+  parseRetryAfterFromHeaders,
   SessionCircuitBreaker,
 } from '../core/http/circuit-breaker.js';
 import {
@@ -275,9 +276,13 @@ export class FandomProvider implements LoreProvider {
           settled = true;
           this.circuitBreaker.recordSuccess('fandom');
         };
-        const markFailure = (reason: string) => {
+        const markFailure = (reason: string, minCooldownMs?: number) => {
           settled = true;
-          this.circuitBreaker.recordFailure('fandom', reason);
+          this.circuitBreaker.recordFailure(
+            'fandom',
+            reason,
+            minCooldownMs !== undefined ? { minCooldownMs } : undefined,
+          );
         };
 
         try {
@@ -326,7 +331,11 @@ export class FandomProvider implements LoreProvider {
           }
 
           if (response.status === 429) {
-            markFailure('http_429');
+            const retryAfterMs = parseRetryAfterFromHeaders(
+              response.headers,
+              this.clock.now(),
+            );
+            markFailure('http_429', retryAfterMs);
             const snap = this.circuitBreaker.getSnapshot('fandom');
             throw new ProviderError({
               code: 'RATE_LIMITED_COOLDOWN',
@@ -351,7 +360,11 @@ export class FandomProvider implements LoreProvider {
           }
 
           if (response.status < 200 || response.status >= 300) {
-            markFailure(`http_${response.status}`);
+            const retryAfterMs =
+              response.status === 503
+                ? parseRetryAfterFromHeaders(response.headers, this.clock.now())
+                : undefined;
+            markFailure(`http_${response.status}`, retryAfterMs);
             const snap = this.circuitBreaker.getSnapshot('fandom');
             throw new ProviderError({
               code: 'SOURCE_TIMEOUT',
@@ -388,7 +401,11 @@ export class FandomProvider implements LoreProvider {
               });
             }
             if (mwCode === 'maxlag' || mwCode === 'ratelimited') {
-              markFailure(mwCode);
+              const retryAfterMs = parseRetryAfterFromHeaders(
+                response.headers,
+                this.clock.now(),
+              );
+              markFailure(mwCode, retryAfterMs);
               const snap = this.circuitBreaker.getSnapshot('fandom');
               throw new ProviderError({
                 code: 'RATE_LIMITED_COOLDOWN',

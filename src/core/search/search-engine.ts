@@ -1111,7 +1111,7 @@ export class LoreSearchEngine {
       if (pageSnap.state === 'OPEN') {
         const apiReady = this.circuitBreaker.getSnapshot('bwiki_api').state !== 'OPEN';
         if (options?.deferOpenWarningIfApiReady && apiReady) {
-          // During the independent API recovery window (t=16s..30s after CDN 567),
+          // During the independent API recovery window (t=16s..30s after a CDN cooldown),
           // skip Tier 2 CDN silently so Tier 4 API can serve cleanly without emitting a
           // false CIRCUIT_BREAKER_OPEN / degraded flag.
           bwikiPageSkippedForApiRecovery = true;

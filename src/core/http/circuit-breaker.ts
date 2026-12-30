@@ -12,6 +12,8 @@ export interface CircuitDomainConfig {
 export interface CircuitFailureOptions {
   /** Explicit one-off cooldown duration overriding default/backoff duration. */
   cooldownMs?: number;
+  /** Minimum cooldown floor (e.g. from upstream Retry-After), applied via Math.max without overriding backoff ladder. */
+  minCooldownMs?: number;
   /** Whether this failure increments the domain's consecutive-failure backoff counter (default true). */
   countTowardsBackoff?: boolean;
   /** When true (default), never shorten an already-active longer OPEN cooldown window. */
@@ -64,6 +66,141 @@ export const DEFAULT_BWIKI_PAGE_BACKOFF_MS: readonly number[] = [
  * a healthy `/ys/api.php` channel for the full 180s.
  */
 export const DEFAULT_BWIKI_LINKED_API_COOLDOWN_MS = 15_000;
+
+/** Upper cap (30 minutes) when honoring an upstream `Retry-After` header. */
+export const MAX_RETRY_AFTER_MS = 1_800_000;
+
+const HTTP_WEEKDAY_PREFIX_RE =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)$/i;
+const IMF_FIXDATE_RE =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} (?:GMT|UTC)$/i;
+const RFC850_DATE_RE =
+  /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} (?:GMT|UTC)$/i;
+const ASCTIME_DATE_RE =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/i;
+
+function parseSingleRetryAfterMs(
+  trimmed: string,
+  nowMs: number,
+  cappedMaxMs: number,
+): number | undefined {
+  if (!trimmed) {
+    return undefined;
+  }
+
+  if (/^\d+$/.test(trimmed)) {
+    if (/^0+$/.test(trimmed)) {
+      return undefined;
+    }
+    const seconds = Number(trimmed);
+    if (!Number.isFinite(seconds) || seconds * 1000 >= cappedMaxMs) {
+      return cappedMaxMs;
+    }
+    return Math.min(cappedMaxMs, Math.ceil(seconds * 1000));
+  }
+
+  let dateInput: string | null = null;
+  if (IMF_FIXDATE_RE.test(trimmed) || RFC850_DATE_RE.test(trimmed)) {
+    dateInput = trimmed;
+  } else if (ASCTIME_DATE_RE.test(trimmed)) {
+    // RFC 9110 §5.6.7: asctime-date is implicitly GMT; append GMT to avoid local-TZ drift.
+    dateInput = `${trimmed} GMT`;
+  }
+
+  if (!dateInput) {
+    return undefined;
+  }
+
+  const parsedDateMs = Date.parse(dateInput);
+  if (!Number.isFinite(parsedDateMs)) {
+    return undefined;
+  }
+  const delayMs = parsedDateMs - nowMs;
+  if (!Number.isFinite(delayMs) || delayMs <= 0) {
+    return undefined;
+  }
+  return Math.min(cappedMaxMs, Math.ceil(delayMs));
+}
+
+function splitRetryAfterHeaderValues(raw: string): string[] {
+  const parts = raw.split(',');
+  const merged: string[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i]!.trim();
+    if (!part) {
+      continue;
+    }
+    if (HTTP_WEEKDAY_PREFIX_RE.test(part) && i + 1 < parts.length) {
+      merged.push(`${part}, ${parts[i + 1]!.trim()}`);
+      i += 1;
+    } else {
+      merged.push(part);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Parses an HTTP `Retry-After` header value (delta-seconds or RFC 9110 HTTP-date,
+ * including comma-joined duplicate headers) relative to `nowMs`. Returns a positive
+ * delay in milliseconds clamped to `maxMs`, or `undefined` when absent, invalid, or
+ * in the past.
+ */
+export function parseRetryAfterMs(
+  headerValue: string | undefined,
+  nowMs: number,
+  maxMs: number = MAX_RETRY_AFTER_MS,
+): number | undefined {
+  const cappedMaxMs = Math.floor(maxMs);
+  if (
+    !headerValue ||
+    !Number.isFinite(nowMs) ||
+    !Number.isFinite(cappedMaxMs) ||
+    cappedMaxMs <= 0
+  ) {
+    return undefined;
+  }
+  const trimmed = headerValue.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  const candidates = trimmed.includes(',')
+    ? splitRetryAfterHeaderValues(trimmed)
+    : [trimmed];
+
+  let longest: number | undefined;
+  for (const candidate of candidates) {
+    const parsed = parseSingleRetryAfterMs(candidate, nowMs, cappedMaxMs);
+    if (parsed !== undefined && (longest === undefined || parsed > longest)) {
+      longest = parsed;
+    }
+  }
+  return longest;
+}
+
+/**
+ * Case-insensitively extracts and parses `Retry-After` from a response header map.
+ */
+export function parseRetryAfterFromHeaders(
+  headers: Record<string, string> | undefined,
+  nowMs: number,
+  maxMs: number = MAX_RETRY_AFTER_MS,
+): number | undefined {
+  if (!headers) {
+    return undefined;
+  }
+  const direct = headers['retry-after'];
+  if (direct !== undefined) {
+    return parseRetryAfterMs(direct, nowMs, maxMs);
+  }
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === 'retry-after') {
+      return parseRetryAfterMs(value, nowMs, maxMs);
+    }
+  }
+  return undefined;
+}
 
 /**
  * Session-level circuit breaker maintaining independent state across tool calls
@@ -224,6 +361,14 @@ export class SessionCircuitBreaker {
       cooldownMs = config.backoffStepsMs[idx] ?? config.cooldownMs;
     } else {
       cooldownMs = config.cooldownMs;
+    }
+
+    if (
+      options?.minCooldownMs !== undefined &&
+      Number.isFinite(options.minCooldownMs) &&
+      options.minCooldownMs > 0
+    ) {
+      cooldownMs = Math.max(cooldownMs, Math.floor(options.minCooldownMs));
     }
 
     const candidateOpenUntil = now + cooldownMs;

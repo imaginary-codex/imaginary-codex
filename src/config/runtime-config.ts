@@ -21,17 +21,28 @@ export interface RuntimeConfig {
   cacheMaxBytes: number;
 }
 
+export const MAX_BWIKI_API_INTERVAL_MS = 300_000; // 5m (prevents 32-bit setTimeout overflow)
+export const MIN_FANDOM_TIMEOUT_MS = 1_000; // 1s
+export const MAX_FANDOM_TIMEOUT_MS = 60_000; // 60s
+export const MIN_FANDOM_COOLDOWN_MS = 60_000; // 60s
+export const MAX_FANDOM_COOLDOWN_MS = 3_600_000; // 60m
+
 const DEFAULT_PAGE_TTL_SECONDS = 86_400; // 24h
 const MAX_PAGE_TTL_SECONDS = 604_800; // 7d
 const DEFAULT_SEARCH_TTL_SECONDS = 28_800; // 8h (within 6h-12h range)
+const MAX_SEARCH_TTL_SECONDS = 604_800; // 7d
 const DEFAULT_CACHE_MAX_BYTES = 100 * 1024 * 1024; // 100 MB
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
   if (!raw) {
     return fallback;
   }
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed <= 0) {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return fallback;
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
     return fallback;
   }
   return parsed;
@@ -70,19 +81,31 @@ export function loadRuntimeConfig(
     env.IMAGINARY_CODEX_BWIKI_API_INTERVAL_MS,
     BWIKI_API_DEFAULT_REFILL_INTERVAL_MS,
   );
-  const bwikiApiIntervalMs = Math.max(
-    BWIKI_API_MIN_REFILL_INTERVAL_MS,
-    requestedBwikiInterval,
+  const bwikiApiIntervalMs = Math.min(
+    MAX_BWIKI_API_INTERVAL_MS,
+    Math.max(BWIKI_API_MIN_REFILL_INTERVAL_MS, requestedBwikiInterval),
   );
 
-  const fandomTimeoutMs = parsePositiveInt(
-    env.IMAGINARY_CODEX_FANDOM_TIMEOUT_MS,
-    DEFAULT_FANDOM_TIMEOUT_MS,
+  const fandomTimeoutMs = Math.min(
+    MAX_FANDOM_TIMEOUT_MS,
+    Math.max(
+      MIN_FANDOM_TIMEOUT_MS,
+      parsePositiveInt(
+        env.IMAGINARY_CODEX_FANDOM_TIMEOUT_MS,
+        DEFAULT_FANDOM_TIMEOUT_MS,
+      ),
+    ),
   );
 
-  const fandomCooldownMs = parsePositiveInt(
-    env.IMAGINARY_CODEX_FANDOM_COOLDOWN_MS,
-    DEFAULT_CIRCUIT_COOLDOWNS_MS.fandom,
+  const fandomCooldownMs = Math.min(
+    MAX_FANDOM_COOLDOWN_MS,
+    Math.max(
+      MIN_FANDOM_COOLDOWN_MS,
+      parsePositiveInt(
+        env.IMAGINARY_CODEX_FANDOM_COOLDOWN_MS,
+        DEFAULT_CIRCUIT_COOLDOWNS_MS.fandom,
+      ),
+    ),
   );
 
   const pageTtlSeconds = Math.min(
@@ -93,9 +116,12 @@ export function loadRuntimeConfig(
     ),
   );
 
-  const searchTtlSeconds = parsePositiveInt(
-    env.IMAGINARY_CODEX_SEARCH_TTL_SECONDS,
-    DEFAULT_SEARCH_TTL_SECONDS,
+  const searchTtlSeconds = Math.min(
+    MAX_SEARCH_TTL_SECONDS,
+    parsePositiveInt(
+      env.IMAGINARY_CODEX_SEARCH_TTL_SECONDS,
+      DEFAULT_SEARCH_TTL_SECONDS,
+    ),
   );
 
   const cacheDisabled =

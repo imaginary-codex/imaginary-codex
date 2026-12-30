@@ -8,6 +8,7 @@ import {
 } from '../core/http/clock.js';
 import {
   DEFAULT_BWIKI_LINKED_API_COOLDOWN_MS,
+  parseRetryAfterFromHeaders,
   SessionCircuitBreaker,
 } from '../core/http/circuit-breaker.js';
 import {
@@ -298,9 +299,13 @@ export class BwikiProvider implements LoreProvider {
         settled = true;
         this.circuitBreaker.recordSuccess('bwiki_page');
       };
-      const markFailure = (reason: string) => {
+      const markFailure = (reason: string, minCooldownMs?: number) => {
         settled = true;
-        this.circuitBreaker.recordFailure('bwiki_page', reason);
+        this.circuitBreaker.recordFailure(
+          'bwiki_page',
+          reason,
+          minCooldownMs !== undefined ? { minCooldownMs } : undefined,
+        );
       };
 
       try {
@@ -386,7 +391,11 @@ export class BwikiProvider implements LoreProvider {
           }
 
           if (response.status === 567 || response.status === 403) {
-            markFailure(`http_${response.status}`);
+            const retryAfterMs =
+              response.status === 567
+                ? parseRetryAfterFromHeaders(response.headers, this.clock.now())
+                : undefined;
+            markFailure(`http_${response.status}`, retryAfterMs);
             // Short protective linkage (15s): stops immediate follow-up bursts from
             // double-hitting `/ys/api.php` without locking a healthy API channel for 180s.
             this.circuitBreaker.recordLinkedCooldown(
@@ -406,7 +415,11 @@ export class BwikiProvider implements LoreProvider {
           }
 
           if (response.status === 429) {
-            markFailure('http_429');
+            const retryAfterMs = parseRetryAfterFromHeaders(
+              response.headers,
+              this.clock.now(),
+            );
+            markFailure('http_429', retryAfterMs);
             this.circuitBreaker.recordLinkedCooldown(
               'bwiki_api',
               'linked_page_http_429',
@@ -435,7 +448,11 @@ export class BwikiProvider implements LoreProvider {
           }
 
           if (response.status < 200 || response.status >= 300) {
-            markFailure(`http_${response.status}`);
+            const retryAfterMs =
+              response.status === 503
+                ? parseRetryAfterFromHeaders(response.headers, this.clock.now())
+                : undefined;
+            markFailure(`http_${response.status}`, retryAfterMs);
             const snap = this.circuitBreaker.getSnapshot('bwiki_page');
             throw new ProviderError({
               code: 'SOURCE_TIMEOUT',
@@ -518,9 +535,13 @@ export class BwikiProvider implements LoreProvider {
           settled = true;
           this.circuitBreaker.recordSuccess('bwiki_api');
         };
-        const markFailure = (reason: string) => {
+        const markFailure = (reason: string, minCooldownMs?: number) => {
           settled = true;
-          this.circuitBreaker.recordFailure('bwiki_api', reason);
+          this.circuitBreaker.recordFailure(
+            'bwiki_api',
+            reason,
+            minCooldownMs !== undefined ? { minCooldownMs } : undefined,
+          );
         };
 
         try {
@@ -555,7 +576,11 @@ export class BwikiProvider implements LoreProvider {
           }
 
           if (response.status === 567 || response.status === 403) {
-            markFailure(`http_${response.status}`);
+            const retryAfterMs =
+              response.status === 567
+                ? parseRetryAfterFromHeaders(response.headers, this.clock.now())
+                : undefined;
+            markFailure(`http_${response.status}`, retryAfterMs);
             const snap = this.circuitBreaker.getSnapshot('bwiki_api');
             throw new ProviderError({
               code: 'WAF_BLOCKED',
@@ -568,7 +593,11 @@ export class BwikiProvider implements LoreProvider {
           }
 
           if (response.status === 429) {
-            markFailure('http_429');
+            const retryAfterMs = parseRetryAfterFromHeaders(
+              response.headers,
+              this.clock.now(),
+            );
+            markFailure('http_429', retryAfterMs);
             const snap = this.circuitBreaker.getSnapshot('bwiki_api');
             throw new ProviderError({
               code: 'RATE_LIMITED_COOLDOWN',
@@ -581,7 +610,11 @@ export class BwikiProvider implements LoreProvider {
           }
 
           if (response.status < 200 || response.status >= 300) {
-            markFailure(`http_${response.status}`);
+            const retryAfterMs =
+              response.status === 503
+                ? parseRetryAfterFromHeaders(response.headers, this.clock.now())
+                : undefined;
+            markFailure(`http_${response.status}`, retryAfterMs);
             const snap = this.circuitBreaker.getSnapshot('bwiki_api');
             throw new ProviderError({
               code: 'SOURCE_TIMEOUT',
@@ -609,7 +642,11 @@ export class BwikiProvider implements LoreProvider {
           if (payload.error) {
             const mwCode = payload.error.code ?? '';
             if (mwCode === 'maxlag' || mwCode === 'ratelimited') {
-              markFailure(mwCode);
+              const retryAfterMs = parseRetryAfterFromHeaders(
+                response.headers,
+                this.clock.now(),
+              );
+              markFailure(mwCode, retryAfterMs);
               const snap = this.circuitBreaker.getSnapshot('bwiki_api');
               throw new ProviderError({
                 code: 'RATE_LIMITED_COOLDOWN',
