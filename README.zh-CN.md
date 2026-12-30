@@ -1,3 +1,5 @@
+![imaginary-codex（虚数典籍）——《原神》双语考据 MCP Server](./docs/assets/social-preview.jpg)
+
 # imaginary-codex（虚数典籍）
 
 [English](./README.md) | **简体中文**

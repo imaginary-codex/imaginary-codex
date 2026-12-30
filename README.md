@@ -1,3 +1,5 @@
+![imaginary-codex — Bilingual Lore Research MCP Server](./docs/assets/social-preview.jpg)
+
 # imaginary-codex
 
 **English** | [简体中文](./README.zh-CN.md)

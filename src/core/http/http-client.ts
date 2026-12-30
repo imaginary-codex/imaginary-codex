@@ -1,6 +1,6 @@
 import { Agent, ProxyAgent, request as undiciRequest, type Dispatcher } from 'undici';
 
-export const DEFAULT_PACKAGE_VERSION = '0.2.0';
+export const DEFAULT_PACKAGE_VERSION = '1.0.0';
 export const DEFAULT_REPOSITORY_URL =
   'https://github.com/imaginary-codex/imaginary-codex';
 
