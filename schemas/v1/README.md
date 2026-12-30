@@ -20,7 +20,7 @@ This directory contains the versioned **JSON Schema (Draft 2020-12)** contracts 
 ## Versioning & Compatibility
 
 - All responses carry `"schema_version": "1.0"` and optional `"duration_ms"` latency telemetry.
-- Additive optional fields or new enum values in `v1.x` minor releases (such as `find_lore_relations`, `bilingual_anchor`, `section_headings`, and `max_bytes` in `v0.2`, or `max_version` filtering in `v1.0`) preserve full backward compatibility for existing `1.0` consumers.
+- Additive optional fields or new enum values in `v1.x` minor releases (such as `find_lore_relations`, `bilingual_anchor`, `section_headings`, and `max_bytes` in `v0.2`) preserve full backward compatibility for existing `1.0` consumers.
 - On single-page Fandom parse reads, `revision_timestamp` may be `null` while `revision_id`, `game_version`, and `change_history` provide revision and release provenance.
 - Breaking field removals or semantic changes will be published under a new major directory (`schemas/v2/`).
 - Tool `*.input.schema.json` files intentionally avoid external `$ref`s so MCP clients can ingest them directly without external dereferencing.

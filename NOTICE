@@ -1,0 +1,51 @@
+imaginary-codex
+Copyright 2026 imaginary-codex contributors
+
+This product includes software developed by the imaginary-codex project
+(https://github.com/imaginary-codex/imaginary-codex) and licensed under
+the Apache License, Version 2.0.
+
+========================================================================
+Third-Party Content, Licensing Boundaries, and Intellectual Property
+========================================================================
+
+1. Software and Documentation Scope (Apache-2.0)
+   The Apache License, Version 2.0 applies solely to the source code,
+   schemas, alias configuration, and original documentation contained in
+   this distribution. This repository does not include game text, game
+   assets, datamined or unreleased game data, or offline copies of
+   third-party wikis.
+
+2. Retrieved Third-Party Wiki Content (Not Covered by Apache-2.0)
+   At runtime, this software retrieves pages on demand from public
+   community wikis. Retrieved content is NOT licensed under Apache-2.0
+   and remains governed by the license and terms of its originating site:
+
+   - Genshin Impact Wiki on Fandom (https://genshin-impact.fandom.com)
+     Community wiki content is generally available under CC BY-SA 3.0
+     (https://creativecommons.org/licenses/by-sa/3.0/).
+
+   - Genshin Impact BWIKI (https://wiki.biligame.com/ys)
+     Community wiki content is generally available under CC BY-NC-SA 4.0
+     (https://creativecommons.org/licenses/by-nc-sa/4.0/), which carries
+     NonCommercial (NC) and ShareAlike (SA) obligations.
+
+   Tool responses preserve source URLs, revision metadata, and license
+   identifiers. Users and downstream integrators are solely responsible
+   for complying with applicable third-party licenses and site terms
+   (including non-commercial boundaries for BWIKI content).
+
+3. Official Game Intellectual Property
+   Genshin Impact (原神) and all related in-game text, character names,
+   lore, artwork, and trademarks are the intellectual property of
+   miHoYo Co., Ltd. / COGNOSPHERE PTE. LTD. (HoYoverse). Community wiki
+   licenses do not alter or diminish those underlying rights.
+
+4. Unofficial Community Project
+   imaginary-codex is an independent, unofficial open-source project. It
+   is not affiliated with, endorsed by, sponsored by, or officially
+   associated with miHoYo / HoYoverse, Fandom, or Bilibili / BWIKI.
+
+5. Contact
+   For intellectual property inquiries or site-operator concerns, please
+   contact the maintainers via https://github.com/imaginary-codex/imaginary-codex.
