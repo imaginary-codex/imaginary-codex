@@ -1,0 +1,73 @@
+name: Lore Search & Parsing Issue / 考据检索与解析偏差
+description: Report a missing cross-wiki anchor, broken outline/section parse, or provenance misclassification / 报告双语锚定缺失、目录或正文解析异常、来源分类偏差
+title: "[Lore]: "
+labels: ["bug", "lore-quality"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form when `imaginary-codex` runs normally but returns inaccurate search hits, broken outlines/sections, missing BWIKI ↔ Fandom links, or misclassified provenance.
+        Both **English** and **简体中文** are welcome.
+
+  - type: dropdown
+    id: issue_type
+    attributes:
+      label: Issue Category / 偏差类型
+      options:
+        - Search / Cross-wiki anchoring (检索 / 中英锚定)
+        - Outline / Section parsing (目录 / 章节解析)
+        - Provenance classification (来源属性标注)
+        - Relations / Co-entity discovery (关联 / 共现发现)
+        - Citations / Change history (脚注 / 修订记录)
+        - Other lore quality issue (其他考据质量问题)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: source
+    attributes:
+      label: Wiki Source Involved / 涉及数据源
+      options:
+        - Both (BWIKI & Fandom)
+        - BWIKI (zh)
+        - Fandom (en)
+    validations:
+      required: true
+
+  - type: textarea
+    id: query
+    attributes:
+      label: Query, Tool Call, or Entry URL / 查询词、工具调用或公开词条链接
+      description: Share the query/CLI command (e.g. `npx -y imaginary-codex outline ... --json`) and the public BWIKI / Fandom URL if known.
+      placeholder: |
+        Tool / CLI: search_lore / outline / read_entry_sections / find_lore_relations
+        Query / Entry: ...
+        Public Wiki URL (optional): https://...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Result / 期望结果
+      description: What entry, section heading, cross-language link, or provenance tag did you expect?
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Result / 实际返回结果
+      description: Summarize what `imaginary-codex` returned (short excerpts or JSON field snippets are great; please do not paste full copyrighted wiki pages or game scripts).
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: etiquette
+    attributes:
+      label: Content Checklist / 内容规范确认
+      options:
+        - label: No leaked, beta, unreleased, or datamined game data is included. / 不包含未公开、测试服或解包数据。
+          required: true
+        - label: No full copyrighted game scripts or complete wiki page dumps are pasted. / 未粘贴完整游戏脚本或整页维基原文镜像。
+          required: true

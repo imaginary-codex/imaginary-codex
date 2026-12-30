@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation & Troubleshooting / 使用文档与排障
+    url: https://github.com/imaginary-codex/imaginary-codex#configuration--troubleshooting
+    about: Check Quick Start, environment variables, and common fixes (including `npx -y imaginary-codex doctor`).
+  - name: 中文使用文档 / Simplified Chinese README
+    url: https://github.com/imaginary-codex/imaginary-codex/blob/main/README.zh-CN.md
+    about: 查看简体中文快速开始、MCP 客户端配置与常见排障说明。
+  - name: Contributing & Content Rules / 贡献与内容边界规范
+    url: https://github.com/imaginary-codex/imaginary-codex/blob/main/CONTRIBUTING.md
+    about: Read repository conventions and content/request etiquette before opening an issue or PR.

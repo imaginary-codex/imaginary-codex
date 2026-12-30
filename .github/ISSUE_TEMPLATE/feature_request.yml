@@ -1,0 +1,47 @@
+name: Feature Request & Feedback / 功能建议与体验反馈
+description: Suggest a new capability, MCP/CLI improvement, or share v1.0 usage feedback / 提出新功能建议、工具与文档改进或分享 1.0 使用体验
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea for improving `imaginary-codex` or feedback from trying `v1.0`? We'd love to hear it!
+        Both **English** and **简体中文** are welcome.
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Area / 建议方向
+      options:
+        - MCP Tool / Schema (MCP 工具与契约)
+        - Stateless JSON CLI / Diagnostics (CLI 与诊断工具)
+        - Companion Skill / Prompts (伴生 Skill 与提示词)
+        - Documentation / Client Setup (文档与客户端接入)
+        - General v1.0 Feedback (1.0 整体体验反馈)
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use Case or Pain Point / 使用场景或痛点
+      description: What lore research workflow or setup step are you trying to accomplish?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution or Suggestion / 建议方案或想法
+      description: Describe how you'd like it to work (optional if you're sharing open-ended feedback).
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: etiquette
+    attributes:
+      label: Project Scope Check / 项目边界确认
+      options:
+        - label: This suggestion aligns with local, on-demand lore research (no bulk scraping, header spoofing, rate-limit bypasses, or leaked/unreleased data). / 该建议符合本机按需考据定位（不涉及批量抓取、请求头伪装、绕过限流或未公开解包数据）。
+          required: true

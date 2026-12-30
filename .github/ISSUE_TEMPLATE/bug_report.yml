@@ -1,0 +1,81 @@
+name: Bug Report / 故障反馈
+description: Report a crash, MCP connection problem, CLI error, or unexpected behavior / 报告崩溃、MCP 接入异常、CLI 报错或其他故障
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Both **English** and **简体中文** are welcome.
+        Before submitting, consider running `npx -y imaginary-codex doctor` to check connectivity and cache status.
+
+  - type: input
+    id: version
+    attributes:
+      label: imaginary-codex Version / 版本号
+      placeholder: "e.g. 1.0.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: client
+    attributes:
+      label: MCP Client / Usage Mode / 使用方式
+      options:
+        - Claude Desktop
+        - Claude Code
+        - Cursor
+        - Stateless JSON CLI
+        - Other MCP Client
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS & Node.js Version / 操作系统与 Node.js 版本
+      placeholder: "e.g. Windows 11, Node v22.14.0 / macOS 15, Node v20.18.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: sources
+    attributes:
+      label: Active Wiki Sources (`IMAGINARY_CODEX_SOURCES`) / 启用数据源
+      options:
+        - both (default)
+        - zh (BWIKI only)
+        - en (Fandom only)
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description & Steps to Reproduce / 问题描述与复现步骤
+      description: Describe what happened, what you expected, and how to reproduce it.
+      placeholder: |
+        1. Configure / run ...
+        2. Ask or execute ...
+        3. Observed error / unexpected result ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Doctor Output or Error Logs (Optional) / 诊断输出或报错日志（可选）
+      description: Paste output from `npx -y imaginary-codex doctor` or relevant stderr logs. Please remove any personal paths or proxy credentials.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: etiquette
+    attributes:
+      label: Checklist / 提交前确认
+      options:
+        - label: This report does not include leaked, beta, unreleased, or datamined game data. / 本反馈不包含未公开、测试服或解包数据。
+          required: true
+        - label: I have removed any personal tokens, proxy credentials, or sensitive local info from pasted logs. / 已去除日志中的个人凭据或敏感路径信息。
+          required: true
